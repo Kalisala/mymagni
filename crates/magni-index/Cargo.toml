@@ -1,0 +1,22 @@
+[package]
+name = "magni-index"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+chrono.workspace = true
+encoding_rs.workspace = true
+magni-core = { path = "../magni-core" }
+magni-extract = { path = "../magni-extract" }
+memchr.workspace = true
+memmap2.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+regex.workspace = true
+regex-syntax.workspace = true
+roaring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="493" height="58" viewBox="0 0 493 58">
+  <defs>
+    <linearGradient id="banPanel" x1="418" y1="0" x2="493" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e2230"/>
+      <stop offset="100%" stop-color="#11131c"/>
+    </linearGradient>
+    <linearGradient id="banLine" x1="0" y1="57" x2="493" y2="57" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e5e7eb"/>
+      <stop offset="72%" stop-color="#cbd5e1"/>
+      <stop offset="86%" stop-color="#7aa2f7"/>
+      <stop offset="100%" stop-color="#9ece6a"/>
+    </linearGradient>
+    <linearGradient id="banIconBg" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e2230"/>
+      <stop offset="100%" stop-color="#11131c"/>
+    </linearGradient>
+    <linearGradient id="banLens" x1="25" y1="30" x2="77" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7aa2f7" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#7aa2f7" stop-opacity="0.03"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="493" height="58" fill="#ffffff"/>
+  <polygon points="424,0 493,0 493,58 408,58" fill="url(#banPanel)"/>
+  <line x1="424" y1="0" x2="408" y2="58" stroke="#7aa2f7" stroke-width="2"/>
+
+  <!-- MyMagni icon badge -->
+  <g transform="translate(438, 10) scale(0.296875)">
+    <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#banIconBg)" stroke="#444e6e" stroke-width="3.2"/>
+    <path d="M84 41 H102" fill="none" stroke="#5c6a99" stroke-width="6.5" stroke-linecap="round"/>
+    <path d="M88 57 H106" fill="none" stroke="#9ece6a" stroke-width="8" stroke-linecap="round"/>
+    <path d="M84 73 H100" fill="none" stroke="#5c6a99" stroke-width="6.5" stroke-linecap="round"/>
+    <path d="M70 77 L91 98" fill="none" stroke="#7aa2f7" stroke-width="9.5" stroke-linecap="round"/>
+    <circle cx="50" cy="57" r="28" fill="url(#banIconBg)"/>
+    <circle cx="50" cy="57" r="28" fill="url(#banLens)" stroke="#7aa2f7" stroke-width="7.5"/>
+    <path d="M36 68 V46 L50 60 L64 46 V68" fill="none" stroke="#edf2f7" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <rect x="0" y="56" width="493" height="2" fill="url(#banLine)"/>
+</svg>

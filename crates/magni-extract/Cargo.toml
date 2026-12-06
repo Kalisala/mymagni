@@ -1,0 +1,15 @@
+[package]
+name = "magni-extract"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+lopdf.workspace = true
+magni-core = { path = "../magni-core" }
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zip.workspace = true
+zstd.workspace = true

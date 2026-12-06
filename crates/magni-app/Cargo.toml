@@ -1,0 +1,37 @@
+[package]
+name = "magni-app"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "mymagni"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+gpui.workspace = true
+magni-core = { path = "../magni-core" }
+magni-fs = { path = "../magni-fs" }
+magni-index = { path = "../magni-index" }
+magni-ipc = { path = "../magni-ipc" }
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[build-dependencies]
+resvg = "0.45"
+tiny-skia = "0.11"
+
+[dev-dependencies]
+resvg = "0.45"
+tiny-skia = "0.11"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"

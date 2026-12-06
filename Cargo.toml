@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/magni-core",
+    "crates/magni-extract",
+    "crates/magni-fs",
+    "crates/magni-index",
+    "crates/magni-ipc",
+    "crates/magni-daemon",
+    "crates/magni-usn-svc",
+    "crates/magni-cli",
+    "crates/magni-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["MyMagni Contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+bincode = "1.3"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+encoding_rs = "0.8"
+gpui = "0.2.2"
+lopdf = { version = "0.35", default-features = false, features = ["nom_parser"] }
+memchr = "2.7"
+memmap2 = "0.9"
+notify = "8.0"
+parking_lot = "0.12"
+quick-xml = "0.37"
+rayon = "1.10"
+regex = "1.11"
+regex-syntax = "0.8"
+roaring = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zstd = "0.13"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

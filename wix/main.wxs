@@ -1,0 +1,207 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+    <Package
+        Name="MyMagni"
+        Manufacturer="MyMagni"
+        Version="$(var.Version)"
+        UpgradeCode="8B4E2D91-7A3F-4C6E-91D5-3F8A2C6E4B19"
+        Scope="perMachine"
+        Language="1033">
+
+        <SummaryInformation
+            Keywords="Installer,Search,Trigram,NTFS,exFAT,GPUI,MyMagni"
+            Description="Ultra-fast pure-Rust Windows machine-wide file and content search with GPUI desktop app, PDF/Office extraction, exFAT offline drives, and NTFS USN Journal diffing"
+            Manufacturer="MyMagni" />
+
+        <MajorUpgrade
+            Schedule="afterInstallInitialize"
+            DowngradeErrorMessage="A newer version of [ProductName] is already installed. Setup will now exit." />
+
+        <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+        <Icon Id="MyMagni.exe" SourceFile="assets\icon.ico" />
+        <Property Id="ARPPRODUCTICON" Value="MyMagni.exe" />
+        <SetProperty Id="ARPINSTALLLOCATION" Value="[APPLICATIONFOLDER]" After="CostFinalize" />
+
+        <StandardDirectory Id="ProgramFiles6432Folder">
+            <Directory Id="APPLICATIONFOLDER" Name="MyMagni" />
+        </StandardDirectory>
+        <StandardDirectory Id="ProgramMenuFolder" />
+        <StandardDirectory Id="DesktopFolder" />
+
+        <!-- Core binaries: GPUI Desktop App + CLI + Background Daemon -->
+        <ComponentGroup Id="ProductComponents" Directory="APPLICATIONFOLDER">
+            <Component Id="MainExecutable" Guid="*">
+                <File
+                    Id="MyMagniExe"
+                    Name="mymagni.exe"
+                    Source="$(var.CargoTargetBinDir)\mymagni.exe"
+                    KeyPath="yes">
+                    <Shortcut
+                        Id="StartMenuShortcut"
+                        Directory="ProgramMenuFolder"
+                        Name="MyMagni"
+                        Description="Ultra-fast machine-wide file &amp; content search"
+                        WorkingDirectory="APPLICATIONFOLDER"
+                        Icon="MyMagni.exe"
+                        Advertise="yes" />
+                </File>
+            </Component>
+
+            <Component Id="CliExecutable" Guid="*">
+                <File
+                    Id="MagniCliExe"
+                    Name="magni.exe"
+                    Source="$(var.CargoTargetBinDir)\magni.exe"
+                    KeyPath="yes" />
+            </Component>
+
+            <Component Id="DaemonExecutable" Guid="*">
+                <File
+                    Id="MagnidExe"
+                    Name="magnid.exe"
+                    Source="$(var.CargoTargetBinDir)\magnid.exe"
+                    KeyPath="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <!-- Optional: Metadata-only NTFS MFT / USN Journal Windows Service for instant millisecond diffs -->
+        <ComponentGroup Id="UsnServiceComponents" Directory="APPLICATIONFOLDER">
+            <Component Id="UsnServiceExecutable" Guid="D4F8A2C6-91E3-4B7A-8E52-6C1F9A3D7B48">
+                <File
+                    Id="MagniUsnSvcExe"
+                    Name="magni-usn-svc.exe"
+                    Source="$(var.CargoTargetBinDir)\magni-usn-svc.exe"
+                    KeyPath="yes" />
+                <ServiceInstall
+                    Id="InstallMyMagniUsnSvc"
+                    Type="ownProcess"
+                    Name="MyMagniUsnSvc"
+                    DisplayName="MyMagni NTFS MFT &amp; USN Journal Service"
+                    Description="Minimal metadata-only Windows Service enabling millisecond NTFS MFT enumeration and USN Journal delta diffs for MyMagni."
+                    Start="auto"
+                    Account="LocalSystem"
+                    ErrorControl="normal"
+                    Arguments="service" />
+                <ServiceControl
+                    Id="ControlMyMagniUsnSvc"
+                    Name="MyMagniUsnSvc"
+                    Start="install"
+                    Stop="both"
+                    Remove="uninstall"
+                    Wait="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <!-- Optional: Desktop Shortcut -->
+        <ComponentGroup Id="DesktopShortcutComponents" Directory="DesktopFolder">
+            <Component Id="DesktopShortcut" Guid="7E3A9B51-4C2D-4F8A-9B16-2E8C5D4F3A71">
+                <Shortcut
+                    Id="DesktopShortcutLink"
+                    Name="MyMagni"
+                    Description="Ultra-fast machine-wide file &amp; content search"
+                    Target="[APPLICATIONFOLDER]mymagni.exe"
+                    WorkingDirectory="APPLICATIONFOLDER"
+                    Icon="MyMagni.exe" />
+                <RegistryValue
+                    Root="HKCU"
+                    Key="Software\MyMagni\Installer"
+                    Name="DesktopShortcut"
+                    Type="integer"
+                    Value="1"
+                    KeyPath="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <!-- Optional: Start Minimized in System Tray on Windows Login -->
+        <ComponentGroup Id="AutoStartComponents" Directory="APPLICATIONFOLDER">
+            <Component Id="AutoStartRegistry" Guid="3C9F1A84-6E2B-4D75-A193-8F4B2C7E5D12">
+                <RegistryValue
+                    Root="HKCU"
+                    Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                    Name="MyMagni"
+                    Type="string"
+                    Value="&quot;[APPLICATIONFOLDER]mymagni.exe&quot; --minimized"
+                    KeyPath="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <!-- Optional: Add install folder to System PATH -->
+        <ComponentGroup Id="PathComponents" Directory="APPLICATIONFOLDER">
+            <Component Id="PathEnv" Guid="9A5C2E78-1F4B-4A6D-8E31-5B9D7C2F4E63" KeyPath="yes">
+                <Environment
+                    Id="PATH"
+                    Name="PATH"
+                    Value="[APPLICATIONFOLDER]"
+                    Permanent="no"
+                    Part="last"
+                    Action="set"
+                    System="yes" />
+            </Component>
+        </ComponentGroup>
+
+        <Feature
+            Id="Application"
+            Title="MyMagni"
+            Description="Installs the MyMagni GPUI desktop app, CLI (magni), background daemon (magnid), and Start Menu shortcut."
+            Level="1"
+            ConfigurableDirectory="APPLICATIONFOLDER"
+            AllowAdvertise="no"
+            Display="expand"
+            AllowAbsent="no">
+            <ComponentGroupRef Id="ProductComponents" />
+
+            <Feature
+                Id="UsnServiceFeature"
+                Title="NTFS USN Journal Service"
+                Description="Installs and starts the minimal metadata-only Windows Service for millisecond NTFS MFT &amp; USN Journal delta diffs."
+                Level="1"
+                AllowAdvertise="no"
+                AllowAbsent="yes">
+                <ComponentGroupRef Id="UsnServiceComponents" />
+            </Feature>
+
+            <Feature
+                Id="DesktopShortcutFeature"
+                Title="Desktop Shortcut"
+                Description="Creates a MyMagni shortcut on the Desktop."
+                Level="1"
+                AllowAdvertise="no"
+                AllowAbsent="yes">
+                <ComponentGroupRef Id="DesktopShortcutComponents" />
+            </Feature>
+
+            <Feature
+                Id="AutoStartFeature"
+                Title="Start Minimized with Windows"
+                Description="Launches MyMagni quietly in the system tray at login so live watching and Alt+Space are always ready."
+                Level="1"
+                AllowAdvertise="no"
+                AllowAbsent="yes">
+                <ComponentGroupRef Id="AutoStartComponents" />
+            </Feature>
+
+            <Feature
+                Id="Environment"
+                Title="Add to PATH"
+                Description="Adds the MyMagni install folder to the system PATH so you can run 'mymagni' and 'magni' from any terminal."
+                Level="1"
+                AllowAdvertise="no"
+                AllowAbsent="yes">
+                <ComponentGroupRef Id="PathComponents" />
+            </Feature>
+        </Feature>
+
+        <WixVariable Id="WixUIBannerBmp" Value="wix\banner.bmp" />
+        <WixVariable Id="WixUIDialogBmp" Value="wix\dialog.bmp" />
+        <WixVariable Id="WixUILicenseRtf" Value="wix\License.rtf" />
+        <ui:WixUI Id="WixUI_FeatureTree" />
+        <UI>
+            <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="CustomizeDlg" Order="99" Condition="1" />
+            <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="99" Condition="1" />
+        </UI>
+
+    </Package>
+</Wix>

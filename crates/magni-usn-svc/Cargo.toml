@@ -1,0 +1,21 @@
+[package]
+name = "magni-usn-svc"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "magni-usn-svc"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+magni-core = { path = "../magni-core" }
+magni-fs = { path = "../magni-fs" }
+magni-ipc = { path = "../magni-ipc" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

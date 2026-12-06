@@ -1,0 +1,122 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod assets;
+mod backend;
+mod tray;
+mod ui;
+
+use assets::EmbeddedAssets;
+use clap::Parser;
+use gpui::{
+    App, Application, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, prelude::*,
+    px, size,
+};
+use magni_core::MagniConfig;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tray::TrayHandle;
+use ui::MagniAppView;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "mymagni",
+    about = "MyMagni — pure-Rust GPUI ultra-fast machine-wide search app"
+)]
+struct Args {
+    /// Override persisted index data directory.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Override `magnid` Named Pipe endpoint.
+    #[arg(long)]
+    pipe: Option<String>,
+
+    /// Optional initial search query on launch.
+    #[arg(short = 'q', long)]
+    query: Option<String>,
+
+    /// Start minimized to the Windows system tray (quiet live-watcher mode).
+    #[arg(long)]
+    minimized: bool,
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "magni_app=info".into()),
+        )
+        .init();
+
+    let args = Args::parse();
+    let mut config = MagniConfig::default();
+    if let Some(dir) = args.data_dir {
+        config.data_dir = dir;
+    }
+    if let Some(pipe) = args.pipe {
+        config.pipe_name = pipe;
+    }
+    let initial_query = args.query;
+    let start_minimized = args.minimized;
+
+    let (tray_handle, tray_rx) = TrayHandle::spawn();
+    let tray_rx = std::sync::Mutex::new(Some(tray_rx));
+    let allow_quit = Arc::new(AtomicBool::new(false));
+
+    Application::new()
+        .with_assets(EmbeddedAssets)
+        .run(move |cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(1160.0), px(740.0)), cx);
+            let window_opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("MyMagni — Ultra-Fast Machine Search".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                focus: !start_minimized,
+                show: !start_minimized,
+                ..Default::default()
+            };
+
+            let tray_for_win = tray_handle.clone();
+            let allow_quit_for_win = Arc::clone(&allow_quit);
+            let rx_opt = tray_rx.lock().unwrap().take();
+
+            cx.open_window(window_opts, move |window, cx| {
+                let tray_close = tray_for_win.clone();
+                let allow_quit_close = Arc::clone(&allow_quit_for_win);
+                window.on_window_should_close(cx, move |_window, _cx| {
+                    if allow_quit_close.load(Ordering::Acquire) {
+                        true
+                    } else {
+                        // Minimize cleanly to the system tray so live watchers keep running!
+                        tray_close.hide_app_window();
+                        false
+                    }
+                });
+
+                let view = cx.new(|cx| {
+                    MagniAppView::new(
+                        config.clone(),
+                        initial_query.clone(),
+                        tray_for_win.clone(),
+                        rx_opt,
+                        Arc::clone(&allow_quit_for_win),
+                        cx,
+                    )
+                });
+                if !start_minimized {
+                    let focus = view.read(cx).focus_handle(cx);
+                    window.focus(&focus);
+                }
+                view
+            })
+            .expect("failed to open MyMagni GPUI window");
+
+            if !start_minimized {
+                cx.activate(true);
+            }
+        });
+}

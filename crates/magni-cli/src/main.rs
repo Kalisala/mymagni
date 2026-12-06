@@ -1,0 +1,966 @@
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use magni_core::{
+    DriveKind, FileRecord, FilesystemKind, IgnoreRules, MagniConfig, OnlineFilter, Query,
+    QueryMode, SearchResponse, VolumeId, VolumeInfo,
+};
+use magni_fs::ntfs::{DEFAULT_USN_PIPE, UsnCursorStore, query_usn_journal_direct};
+use magni_fs::{discover_mounted_volumes, inspect_root, scan_root};
+use magni_index::{ContentBatchStats, IndexManager};
+use magni_ipc::usn::{UsnRequest, UsnResponse, send_usn_request};
+use magni_ipc::{IpcRequest, IpcResponse, send_request};
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "magni",
+    about = "MyMagni — ultra-fast machine-wide filename & context-match search (NTFS, exFAT & offline drives)"
+)]
+struct Cli {
+    /// Override persisted index data directory.
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Override Named Pipe / IPC endpoint.
+    #[arg(long, global = true)]
+    pipe: Option<String>,
+
+    /// Bypass running daemon and operate directly against local index snapshots.
+    #[arg(long, global = true)]
+    standalone: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Search filenames (default) or contents (`-c` / `-r`).
+    Search {
+        /// Query terms and filters (ext:, in:, vol:, size:, modified:, online:only, -exclude).
+        query: Vec<String>,
+
+        /// Search inside file contents (Tier 2 trigram index + context lines).
+        #[arg(short = 'c', long)]
+        content: bool,
+
+        /// Treat query as regex (implies content search).
+        #[arg(short = 'r', long)]
+        regex: bool,
+
+        /// Case-sensitive matching.
+        #[arg(short = 's', long)]
+        case_sensitive: bool,
+
+        /// Context lines before and after each content match.
+        #[arg(short = 'C', long, default_value_t = 2)]
+        context: usize,
+
+        /// Maximum file hits to return.
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: usize,
+
+        /// Restrict to currently mounted/online drives only.
+        #[arg(long)]
+        online_only: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Instant machine-wide content & regex search with surrounding context lines (Tier 2).
+    #[command(alias = "g")]
+    Grep {
+        /// Query terms/pattern and filters (ext:, in:, vol:, size:, modified:, -exclude).
+        query: Vec<String>,
+
+        /// Treat the primary query as a regex pattern.
+        #[arg(short = 'r', long)]
+        regex: bool,
+
+        /// Case-sensitive matching.
+        #[arg(short = 's', long)]
+        case_sensitive: bool,
+
+        /// Symmetric context lines before & after each match.
+        #[arg(short = 'C', long)]
+        context: Option<usize>,
+
+        /// Context lines before each match.
+        #[arg(short = 'B', long)]
+        before: Option<usize>,
+
+        /// Context lines after each match.
+        #[arg(short = 'A', long)]
+        after: Option<usize>,
+
+        /// Filter by comma-separated extensions (e.g. --ext rs,ts,md).
+        #[arg(long)]
+        ext: Option<String>,
+
+        /// Filter by path substring.
+        #[arg(long = "in")]
+        in_path: Option<String>,
+
+        /// Maximum matching files to return.
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: usize,
+
+        /// Maximum matched lines shown per file.
+        #[arg(short = 'm', long, default_value_t = 5)]
+        max_matches: usize,
+
+        /// Restrict to currently mounted/online drives only.
+        #[arg(long)]
+        online_only: bool,
+
+        /// Disable ANSI color output.
+        #[arg(long)]
+        no_color: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Scan and index a drive or directory (Tier 1 filenames + Tier 2 content trigrams).
+    Index {
+        /// Drive root (e.g. E:\) or folder path to scan.
+        path: PathBuf,
+
+        /// Do not attach a live watcher in the daemon.
+        #[arg(long)]
+        no_watch: bool,
+
+        /// Index filenames & metadata only (skip Tier 2 content indexing).
+        #[arg(long)]
+        filename_only: bool,
+    },
+
+    /// Compact Tier 2 content trigram shards and purge tombstones.
+    Compact,
+
+    /// List detected OS volumes (NTFS, exFAT, removable) and indexed/offline partitions.
+    Volumes,
+
+    /// Release watcher handles and mark a volume offline for clean Safe Eject.
+    Eject {
+        /// Volume ID (from `magni volumes`).
+        volume_id: String,
+    },
+
+    /// Inspect NTFS MFT / USN Journal service status, cursors, or probe a drive.
+    Usn {
+        #[command(subcommand)]
+        action: UsnCommands,
+    },
+
+    /// Show daemon and Tier 1 / Tier 2 index statistics.
+    Status,
+
+    /// Stop the running `magnid` daemon.
+    Stop,
+
+    /// Benchmark Tier 1 filename scanning and query latency.
+    Bench {
+        /// Number of synthetic files to generate if `--dir` is omitted.
+        #[arg(long, default_value_t = 250_000)]
+        count: usize,
+
+        /// Optional real directory to scan & benchmark instead of synthetic data.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Query string to benchmark.
+        #[arg(long, default_value = "invoice 2026 ext:pdf")]
+        query: String,
+    },
+
+    /// Benchmark Tier 2 content trigram indexing throughput & context-match query latency.
+    BenchContent {
+        /// Directory to scan and index into a temporary Tier 2 benchmark store.
+        #[arg(long)]
+        dir: PathBuf,
+
+        /// Query string to benchmark.
+        #[arg(long)]
+        query: String,
+
+        /// Treat query as regex.
+        #[arg(short = 'r', long)]
+        regex: bool,
+
+        /// Context lines around each match.
+        #[arg(short = 'C', long, default_value_t = 2)]
+        context: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UsnCommands {
+    /// Check `magni-usn-svc` bridge availability and list saved USN cursors.
+    Status {
+        /// Override USN bridge Named Pipe.
+        #[arg(long, default_value = DEFAULT_USN_PIPE)]
+        usn_pipe: String,
+    },
+    /// Probe NTFS USN Journal metadata on a drive (e.g. `magni usn probe C`).
+    Probe {
+        /// Drive letter (e.g. C or C:\).
+        drive: String,
+        /// Override USN bridge Named Pipe.
+        #[arg(long, default_value = DEFAULT_USN_PIPE)]
+        usn_pipe: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let mut config = MagniConfig::default();
+    if let Some(dir) = cli.data_dir {
+        config.data_dir = dir;
+    }
+    if let Some(pipe) = cli.pipe {
+        config.pipe_name = pipe;
+    }
+
+    match cli.command {
+        Commands::Search {
+            query,
+            content,
+            regex,
+            case_sensitive,
+            context,
+            limit,
+            online_only,
+            json,
+        } => {
+            let raw = query.join(" ");
+            let mode = if regex {
+                QueryMode::Regex
+            } else if content {
+                QueryMode::Content
+            } else {
+                QueryMode::Filename
+            };
+            let mut q = if regex && !raw.contains("re:") {
+                let mut parsed = Query::parse_with_mode("", QueryMode::Regex);
+                parsed.raw = raw.clone();
+                parsed.regex_patterns.push(raw);
+                parsed
+            } else {
+                Query::parse_with_mode(&raw, mode)
+            };
+            q.limit = limit;
+            q.before_context = context;
+            q.after_context = context;
+            if case_sensitive {
+                q.case_sensitive = true;
+            }
+            if online_only {
+                q.online_filter = OnlineFilter::OnlineOnly;
+            }
+
+            let resp = execute_query(&config, cli.standalone, &q).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else if q.mode == QueryMode::Filename {
+                print_filename_results(&resp);
+            } else {
+                print_content_results(&resp, true);
+            }
+        }
+
+        Commands::Grep {
+            query,
+            regex,
+            case_sensitive,
+            context,
+            before,
+            after,
+            ext,
+            in_path,
+            limit,
+            max_matches,
+            online_only,
+            no_color,
+            json,
+        } => {
+            let raw = query.join(" ");
+            let mut q = if regex && !raw.contains("re:") {
+                let mut parsed = Query::parse_with_mode("", QueryMode::Regex);
+                parsed.raw = raw.clone();
+                parsed.regex_patterns.push(raw);
+                parsed
+            } else {
+                Query::parse_with_mode(&raw, QueryMode::Content)
+            };
+
+            if let Some(c) = context {
+                q.before_context = c;
+                q.after_context = c;
+            }
+            if let Some(b) = before {
+                q.before_context = b;
+            }
+            if let Some(a) = after {
+                q.after_context = a;
+            }
+            if let Some(exts) = ext {
+                for e in exts.split(',').filter(|s| !s.is_empty()) {
+                    q.extensions
+                        .push(e.trim_start_matches('.').to_ascii_lowercase());
+                }
+            }
+            if let Some(p) = in_path {
+                q.path_filters
+                    .push(p.replace('\\', "/").to_ascii_lowercase());
+            }
+            if case_sensitive {
+                q.case_sensitive = true;
+            }
+            if online_only {
+                q.online_filter = OnlineFilter::OnlineOnly;
+            }
+            q.limit = limit;
+            q.max_matches_per_file = max_matches;
+
+            let resp = execute_query(&config, cli.standalone, &q).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                print_content_results(&resp, !no_color);
+            }
+        }
+
+        Commands::Index {
+            path,
+            no_watch,
+            filename_only,
+        } => {
+            let index_content = !filename_only;
+            if !cli.standalone {
+                if let Ok(resp) = send_request(
+                    &config.pipe_name,
+                    &IpcRequest::IndexPath {
+                        path: path.clone(),
+                        watch: !no_watch,
+                        index_content,
+                    },
+                )
+                .await
+                {
+                    match resp {
+                        IpcResponse::Indexed(s) => {
+                            println!(
+                                "Indexed {} [{} | {} | {}] in {} ms (+{} added, ~{} updated, -{} removed, ={} unchanged)",
+                                s.volume.display_name(),
+                                s.volume.id,
+                                s.volume.filesystem,
+                                s.scan_backend,
+                                s.scan_elapsed_ms,
+                                s.added,
+                                s.updated,
+                                s.removed,
+                                s.unchanged
+                            );
+                            if let Some(c) = s.content {
+                                print_content_batch_stats(&c);
+                            }
+                            return Ok(());
+                        }
+                        IpcResponse::Error { message } => bail!(message),
+                        _ => {}
+                    }
+                }
+            }
+
+            // Standalone indexing fallback (persists Tier 1 + Tier 2 to data_dir).
+            let ignore = IgnoreRules::from_config(&config);
+            let mgr = IndexManager::with_max_content_bytes(
+                config.data_dir.clone(),
+                config.max_content_file_bytes,
+            );
+            let _ = mgr.load_from_disk();
+            let vol = inspect_root(&path);
+            let (records, scan_stats) = scan_root(&path, &ignore)?;
+            let delta = mgr.upsert_volume_scan(vol.clone(), records.clone(), true)?;
+            println!(
+                "Indexed (standalone) {} [{} | {}] in {} ms (+{} added, ~{} updated, -{} removed, ={} unchanged)",
+                vol.display_name(),
+                vol.id,
+                vol.filesystem,
+                scan_stats.elapsed_ms,
+                delta.added,
+                delta.updated,
+                delta.removed,
+                delta.unchanged
+            );
+            if index_content {
+                let root_path = vol.mount_point.as_deref().unwrap_or(path.as_path());
+                let cstats = mgr.index_volume_content(&vol.id, root_path, &records)?;
+                print_content_batch_stats(&cstats);
+            }
+        }
+
+        Commands::Compact => {
+            if !cli.standalone {
+                if let Ok(resp) = send_request(&config.pipe_name, &IpcRequest::Compact).await {
+                    match resp {
+                        IpcResponse::Ack { message } => {
+                            println!("{message}");
+                            return Ok(());
+                        }
+                        IpcResponse::Error { message } => bail!(message),
+                        _ => {}
+                    }
+                }
+            }
+            let mgr = IndexManager::new(config.data_dir.clone());
+            mgr.load_from_disk()?;
+            let n = mgr.compact_all()?;
+            println!("Compacted {n} volume content index(es) (standalone)");
+        }
+
+        Commands::Volumes => {
+            println!("=== Detected Mounted OS Volumes ===");
+            let os_vols = discover_mounted_volumes();
+            if os_vols.is_empty() {
+                println!("  (none detected)");
+            } else {
+                for v in &os_vols {
+                    let i = &v.info;
+                    println!(
+                        "  {:<6} {:<18} {:<8} {:<10} id={}  usn={}",
+                        i.last_mount_point.display(),
+                        if i.label.is_empty() {
+                            "(no label)"
+                        } else {
+                            &i.label
+                        },
+                        i.filesystem,
+                        i.drive_kind,
+                        i.id,
+                        if i.filesystem.supports_usn_journal() {
+                            "supported"
+                        } else {
+                            "portable"
+                        }
+                    );
+                }
+            }
+
+            println!("\n=== Indexed Volumes (Online & Offline) ===");
+            let indexed = if !cli.standalone {
+                match send_request(&config.pipe_name, &IpcRequest::ListVolumes).await {
+                    Ok(IpcResponse::Volumes(v)) => v,
+                    _ => load_volumes_standalone(&config)?,
+                }
+            } else {
+                load_volumes_standalone(&config)?
+            };
+
+            if indexed.is_empty() {
+                println!("  (no indexed volumes yet — run `magni index <path>`)");
+            } else {
+                for v in indexed {
+                    let state = if v.online { "ONLINE " } else { "OFFLINE" };
+                    println!(
+                        "  [{}] {:<18} {:<8} {:>9} files  mount={}  id={}",
+                        state,
+                        v.display_name(),
+                        v.filesystem,
+                        v.indexed_files,
+                        v.last_mount_point.display(),
+                        v.id
+                    );
+                }
+            }
+        }
+
+        Commands::Eject { volume_id } => {
+            let resp = send_request(
+                &config.pipe_name,
+                &IpcRequest::PrepareEject {
+                    volume_id: VolumeId(volume_id),
+                },
+            )
+            .await?;
+            match resp {
+                IpcResponse::Ack { message } => println!("{message}"),
+                IpcResponse::Error { message } => bail!(message),
+                other => println!("{other:?}"),
+            }
+        }
+
+        Commands::Usn { action } => match action {
+            UsnCommands::Status { usn_pipe } => {
+                match send_usn_request(&usn_pipe, &UsnRequest::Ping).await {
+                    Ok(UsnResponse::Pong { service_version }) => {
+                        println!("USN Service:     RUNNING (v{service_version} at {usn_pipe})");
+                    }
+                    _ => {
+                        println!(
+                            "USN Service:     NOT RUNNING (zero-admin portable scanner active; run `magni-usn-svc install` as Admin for Turbo NTFS MFT)"
+                        );
+                    }
+                }
+                let store = UsnCursorStore::new(&config.data_dir);
+                let cursors = store.list_all()?;
+                if cursors.is_empty() {
+                    println!("Saved cursors:   (none)");
+                } else {
+                    println!("Saved cursors:");
+                    for c in cursors {
+                        println!(
+                            "  {}:\\  id={}  journal={:#x}  next_usn={}",
+                            c.drive, c.volume_id, c.journal_id, c.next_usn
+                        );
+                    }
+                }
+            }
+            UsnCommands::Probe { drive, usn_pipe } => {
+                let ch = drive
+                    .chars()
+                    .find(|c| c.is_ascii_alphabetic())
+                    .ok_or_else(|| anyhow::anyhow!("invalid drive letter: `{drive}`"))?
+                    .to_ascii_uppercase();
+
+                let info = match send_usn_request(&usn_pipe, &UsnRequest::QueryJournal { drive: ch })
+                    .await
+                {
+                    Ok(UsnResponse::Journal(j)) => Ok(("magni-usn-svc", j)),
+                    Ok(UsnResponse::Error { message }) => Err(message),
+                    _ => query_usn_journal_direct(ch)
+                        .map(|j| ("direct-ioctl", j))
+                        .map_err(|e| e.to_string()),
+                };
+
+                match info {
+                    Ok((via, j)) => {
+                        println!("NTFS USN Journal on {}:\\ (via {via}):", j.drive);
+                        println!("  Journal ID:       {:#018x}", j.journal_id);
+                        println!("  First USN:        {}", j.first_usn);
+                        println!("  Lowest Valid USN: {}", j.lowest_valid_usn);
+                        println!("  Next USN:         {}", j.next_usn);
+                        println!("  Max Size:         {}", format_size(j.maximum_size));
+                    }
+                    Err(msg) => {
+                        println!("Could not open NTFS USN journal on {ch}:\\: {msg}");
+                        println!(
+                            "Note: MyMagni automatically uses the fast zero-admin portable scanner for non-elevated NTFS and all exFAT/FAT32 drives."
+                        );
+                    }
+                }
+            }
+        },
+
+        Commands::Status => {
+            if !cli.standalone {
+                if let Ok(IpcResponse::Status {
+                    index,
+                    active_watchers,
+                }) = send_request(&config.pipe_name, &IpcRequest::Status).await
+                {
+                    println!("Daemon:          RUNNING ({})", config.pipe_name);
+                    println!("Tier 1 files:    {}", index.total_files);
+                    println!(
+                        "Volumes:         {} ({} online, {} offline)",
+                        index.total_volumes, index.online_volumes, index.offline_volumes
+                    );
+                    println!(
+                        "Tier 2 content:  {} docs | {} shard(s) | {} L0 pending | {} on disk",
+                        index.content_docs,
+                        index.content_shards,
+                        index.content_l0_docs,
+                        format_size(index.content_disk_bytes)
+                    );
+                    println!(
+                        "Rich doc cache:  {} docs | {} zstd-compressed",
+                        index.cached_text_docs,
+                        format_size(index.cached_text_bytes)
+                    );
+                    println!("Active watchers: {}", active_watchers);
+                    println!("Data dir:        {}", index.data_dir.display());
+                    return Ok(());
+                }
+            }
+            let mgr = IndexManager::new(config.data_dir.clone());
+            let _ = mgr.load_from_disk();
+            let mounted: Vec<_> = discover_mounted_volumes()
+                .into_iter()
+                .map(|d| d.info)
+                .collect();
+            mgr.sync_mounted_volumes(&mounted);
+            let s = mgr.status();
+            println!("Daemon:          STOPPED (showing persisted snapshots)");
+            println!("Tier 1 files:    {}", s.total_files);
+            println!(
+                "Volumes:         {} ({} online, {} offline)",
+                s.total_volumes, s.online_volumes, s.offline_volumes
+            );
+            println!(
+                "Tier 2 content:  {} docs | {} shard(s) | {} on disk",
+                s.content_docs,
+                s.content_shards,
+                format_size(s.content_disk_bytes)
+            );
+            println!(
+                "Rich doc cache:  {} docs | {} zstd-compressed",
+                s.cached_text_docs,
+                format_size(s.cached_text_bytes)
+            );
+            println!("Data dir:        {}", s.data_dir.display());
+        }
+
+        Commands::Stop => {
+            let resp = send_request(&config.pipe_name, &IpcRequest::Shutdown).await?;
+            match resp {
+                IpcResponse::Ack { message } => println!("{message}"),
+                IpcResponse::Error { message } => bail!(message),
+                other => println!("{other:?}"),
+            }
+        }
+
+        Commands::Bench { count, dir, query } => {
+            run_bench(count, dir, &query)?;
+        }
+
+        Commands::BenchContent {
+            dir,
+            query,
+            regex,
+            context,
+        } => {
+            run_bench_content(&dir, &query, regex, context)?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn execute_query(
+    config: &MagniConfig,
+    standalone: bool,
+    q: &Query,
+) -> Result<SearchResponse> {
+    if !standalone {
+        match send_request(&config.pipe_name, &IpcRequest::Search(q.clone())).await {
+            Ok(IpcResponse::Search(r)) => return Ok(r),
+            Ok(IpcResponse::Error { message }) => bail!(message),
+            _ => {}
+        }
+    }
+    search_standalone(config, q)
+}
+
+fn search_standalone(config: &MagniConfig, query: &Query) -> Result<SearchResponse> {
+    let mgr = IndexManager::with_max_content_bytes(
+        config.data_dir.clone(),
+        config.max_content_file_bytes,
+    );
+    mgr.load_from_disk()?;
+    let mounted: Vec<_> = discover_mounted_volumes()
+        .into_iter()
+        .map(|d| d.info)
+        .collect();
+    mgr.sync_mounted_volumes(&mounted);
+    Ok(mgr.search(query))
+}
+
+fn load_volumes_standalone(config: &MagniConfig) -> Result<Vec<VolumeInfo>> {
+    let mgr = IndexManager::new(config.data_dir.clone());
+    mgr.load_from_disk()?;
+    let mounted: Vec<_> = discover_mounted_volumes()
+        .into_iter()
+        .map(|d| d.info)
+        .collect();
+    mgr.sync_mounted_volumes(&mounted);
+    Ok(mgr.list_volumes())
+}
+
+fn print_content_batch_stats(c: &ContentBatchStats) {
+    let mb = c.bytes_ingested as f64 / (1024.0 * 1024.0);
+    let secs = (c.elapsed_ms.max(1) as f64) / 1000.0;
+    let mb_s = mb / secs;
+    println!(
+        "  Tier 2 content: {} indexed ({} rich PDF/Office, {:.2} MiB @ {:.1} MiB/s), {} unchanged, {} binary/large skipped, {} removed in {} ms",
+        c.indexed, c.rich_docs_indexed, mb, mb_s, c.unchanged, c.skipped_binary_or_large, c.removed, c.elapsed_ms
+    );
+}
+
+fn print_filename_results(resp: &SearchResponse) {
+    let ms = resp.elapsed_us as f64 / 1000.0;
+    println!(
+        "Found {} hits (checked {} candidates) in {:.2} ms{}",
+        resp.hits.len(),
+        resp.total_candidates,
+        ms,
+        if resp.offline_volumes_searched > 0 {
+            format!(" [{} offline volume(s) included]", resp.offline_volumes_searched)
+        } else {
+            String::new()
+        }
+    );
+    for hit in &resp.hits {
+        let badge = if hit.online {
+            String::new()
+        } else {
+            format!(" [OFFLINE: {}]", hit.volume_label)
+        };
+        let kind = if hit.is_dir { "DIR " } else { "FILE" };
+        println!(
+            "  {} {:>9}  {}{}",
+            kind,
+            format_size(hit.size),
+            hit.full_path,
+            badge
+        );
+    }
+}
+
+fn print_content_results(resp: &SearchResponse, color: bool) {
+    let ms = resp.elapsed_us as f64 / 1000.0;
+    let (c_path, c_line, c_match, c_dim, c_reset) = if color {
+        ("\x1b[35;1m", "\x1b[32m", "\x1b[31;1m", "\x1b[90m", "\x1b[0m")
+    } else {
+        ("", "", "", "", "")
+    };
+
+    println!(
+        "Found {} matching files (verified {} trigram candidates) in {:.2} ms{}",
+        resp.hits.len(),
+        resp.total_candidates,
+        ms,
+        if resp.offline_volumes_searched > 0 {
+            format!(" [{} offline volume(s) included]", resp.offline_volumes_searched)
+        } else {
+            String::new()
+        }
+    );
+
+    for hit in &resp.hits {
+        let badge = if hit.online {
+            format!(
+                " ({} match{})",
+                hit.match_count,
+                if hit.match_count == 1 { "" } else { "es" }
+            )
+        } else if !hit.context_hunks.is_empty() {
+            format!(
+                " [OFFLINE: {} — cached context, {} match{}]",
+                hit.volume_label,
+                hit.match_count,
+                if hit.match_count == 1 { "" } else { "es" }
+            )
+        } else {
+            format!(" [OFFLINE: {} — trigram match]", hit.volume_label)
+        };
+        println!("\n{c_path}{}{c_reset}{c_dim}{badge}{c_reset}", hit.full_path);
+
+        for (hunk_idx, hunk) in hit.context_hunks.iter().enumerate() {
+            if hunk_idx > 0 {
+                println!("{c_dim}  --{c_reset}");
+            }
+            for line in &hunk.lines {
+                let sep = if line.is_match { ":" } else { "-" };
+                let rendered = if line.is_match && !line.match_ranges.is_empty() && color {
+                    highlight_line(&line.text, &line.match_ranges, c_match, c_reset)
+                } else {
+                    line.text.clone()
+                };
+                println!(
+                    "  {c_line}{:>5}{c_reset}{c_dim}{sep}{c_reset} {rendered}",
+                    line.line_number
+                );
+            }
+        }
+    }
+}
+
+fn highlight_line(text: &str, ranges: &[(usize, usize)], start_esc: &str, end_esc: &str) -> String {
+    let mut out = String::with_capacity(text.len() + ranges.len() * 12);
+    let mut cursor = 0usize;
+    for &(s, e) in ranges {
+        if s >= cursor && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e) {
+            out.push_str(&text[cursor..s]);
+            out.push_str(start_esc);
+            out.push_str(&text[s..e]);
+            out.push_str(end_esc);
+            cursor = e;
+        }
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out
+}
+
+fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn run_bench(count: usize, dir: Option<PathBuf>, query_str: &str) -> Result<()> {
+    let mgr = IndexManager::new(std::env::temp_dir().join("mymagni-bench"));
+    if let Some(root) = dir {
+        let ignore = IgnoreRules::default_rules();
+        let vol = inspect_root(&root);
+        let (records, scan) = scan_root(&root, &ignore)?;
+        let n = records.len();
+        let build_start = Instant::now();
+        mgr.upsert_volume_scan(vol, records, false)?;
+        let build_ms = build_start.elapsed().as_millis();
+        println!(
+            "Scanned {} entries in {} ms | Built Tier 1 trigram index in {} ms",
+            n, scan.elapsed_ms, build_ms
+        );
+    } else {
+        let gen_start = Instant::now();
+        let exts = ["rs", "ts", "md", "pdf", "docx", "xlsx", "json", "toml", "txt"];
+        let folders = ["Projects", "Documents", "Finance", "Archive", "Media", "Work"];
+        let mut records = Vec::with_capacity(count);
+        for i in 0..count {
+            let f = folders[i % folders.len()];
+            let e = exts[i % exts.len()];
+            let name = if i % 5000 == 0 {
+                format!("{f}/2026/client_invoice_2026_{i}.pdf")
+            } else {
+                format!("{f}/sub_{}/module_{}_{}.{}", i % 200, i % 97, i, e)
+            };
+            records.push(FileRecord {
+                rel_path: name,
+                size: ((i as u64) * 137) % 10_000_000,
+                mtime_ms: 1_700_000_000_000 + (i as i64) * 1000,
+                is_dir: false,
+            });
+        }
+        let vol = VolumeInfo {
+            id: VolumeId::from_serial("exfat", 0xCAFEBABE),
+            label: "SyntheticExFatSSD".to_string(),
+            filesystem: FilesystemKind::ExFat,
+            drive_kind: DriveKind::Removable,
+            serial_number: Some(0xCAFEBABE),
+            mount_point: Some(PathBuf::from("E:\\")),
+            last_mount_point: PathBuf::from("E:\\"),
+            online: true,
+            indexed_files: 0,
+            last_indexed_ms: 0,
+        };
+        let build_start = Instant::now();
+        mgr.upsert_volume_scan(vol, records, false)?;
+        println!(
+            "Generated & indexed {} synthetic files in {} ms (index build: {} ms)",
+            count,
+            gen_start.elapsed().as_millis(),
+            build_start.elapsed().as_millis()
+        );
+    }
+
+    let q = Query::parse(query_str);
+    let _ = mgr.search(&q);
+    let mut times_us = Vec::with_capacity(10);
+    let mut last_resp = None;
+    for _ in 0..10 {
+        let resp = mgr.search(&q);
+        times_us.push(resp.elapsed_us);
+        last_resp = Some(resp);
+    }
+    times_us.sort_unstable();
+    let median_ms = times_us[times_us.len() / 2] as f64 / 1000.0;
+    let min_ms = times_us[0] as f64 / 1000.0;
+    if let Some(resp) = last_resp {
+        println!(
+            "Query `{}` -> {} hits (checked {} candidates) | min={:.3} ms, median={:.3} ms",
+            query_str,
+            resp.hits.len(),
+            resp.total_candidates,
+            min_ms,
+            median_ms
+        );
+    }
+    Ok(())
+}
+
+fn run_bench_content(dir: &PathBuf, query_str: &str, regex: bool, context: usize) -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!(
+        "mymagni-bench-content-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let ignore = IgnoreRules::default_rules();
+    let mgr = IndexManager::new(tmp.clone());
+    let vol = inspect_root(dir);
+    let (records, scan) = scan_root(dir, &ignore)?;
+    mgr.upsert_volume_scan(vol.clone(), records.clone(), false)?;
+
+    let root_path = vol.mount_point.as_deref().unwrap_or(dir.as_path());
+    let cstats = mgr.index_volume_content(&vol.id, root_path, &records)?;
+    let status = mgr.status();
+
+    println!(
+        "Scanned {} entries in {} ms",
+        records.len(),
+        scan.elapsed_ms
+    );
+    print_content_batch_stats(&cstats);
+    println!(
+        "Tier 2 index on disk: {} ({} shard(s))",
+        format_size(status.content_disk_bytes),
+        status.content_shards
+    );
+
+    let mut q = if regex {
+        let mut parsed = Query::parse_with_mode("", QueryMode::Regex);
+        parsed.raw = query_str.to_string();
+        parsed.regex_patterns.push(query_str.to_string());
+        parsed
+    } else {
+        Query::parse_with_mode(query_str, QueryMode::Content)
+    };
+    q.before_context = context;
+    q.after_context = context;
+
+    // Warmup + 10 runs
+    let _ = mgr.search(&q);
+    let mut times_us = Vec::with_capacity(10);
+    let mut last_resp = None;
+    for _ in 0..10 {
+        let resp = mgr.search(&q);
+        times_us.push(resp.elapsed_us);
+        last_resp = Some(resp);
+    }
+    times_us.sort_unstable();
+    let min_ms = times_us[0] as f64 / 1000.0;
+    let median_ms = times_us[times_us.len() / 2] as f64 / 1000.0;
+
+    if let Some(resp) = last_resp {
+        println!(
+            "Content query `{}` -> {} files (verified {} trigram candidates) | min={:.3} ms, median={:.3} ms",
+            query_str,
+            resp.hits.len(),
+            resp.total_candidates,
+            min_ms,
+            median_ms
+        );
+    }
+
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

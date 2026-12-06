@@ -1,0 +1,6 @@
+/target/
+**/*.rs.bk
+*.pdb
+.magni-data/
+.DS_Store
+Thumbs.db

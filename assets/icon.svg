@@ -1,4 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#e11d48"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">M</text>
+<svg width="256" height="256" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e2230"/>
+      <stop offset="100%" stop-color="#11131c"/>
+    </linearGradient>
+    <linearGradient id="lens" x1="25" y1="30" x2="77" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7aa2f7" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#7aa2f7" stop-opacity="0.02"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="#343b52" stroke-width="2.5"/>
+  <!-- Context lines (-C 1: before, highlighted match, after) -->
+  <path d="M84 41 H102" stroke="#5c6a99" stroke-width="6.5" stroke-linecap="round"/>
+  <path d="M88 57 H106" stroke="#9ece6a" stroke-width="8" stroke-linecap="round"/>
+  <path d="M84 73 H100" stroke="#5c6a99" stroke-width="6.5" stroke-linecap="round"/>
+  <!-- Magnifier handle -->
+  <path d="M70 77 L91 98" stroke="#7aa2f7" stroke-width="9.5" stroke-linecap="round"/>
+  <!-- Magnifier lens -->
+  <circle cx="50" cy="57" r="28" fill="url(#bg)"/>
+  <circle cx="50" cy="57" r="28" fill="url(#lens)" stroke="#7aa2f7" stroke-width="7.5"/>
+  <!-- Center crisp M -->
+  <path d="M36 68 V46 L50 60 L64 46 V68" stroke="#edf2f7" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

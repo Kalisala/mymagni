@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="493" height="312" viewBox="0 0 493 312">
+  <defs>
+    <linearGradient id="dlgBg" x1="0" y1="0" x2="164" y2="312" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1b2030"/>
+      <stop offset="55%" stop-color="#131622"/>
+      <stop offset="100%" stop-color="#0d1018"/>
+    </linearGradient>
+    <radialGradient id="glowBlue" cx="28" cy="48" r="130" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7aa2f7" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#7aa2f7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowGreen" cx="148" cy="276" r="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9ece6a" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#9ece6a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edgeAccent" x1="162" y1="0" x2="162" y2="312" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7aa2f7"/>
+      <stop offset="52%" stop-color="#bb9af7"/>
+      <stop offset="100%" stop-color="#9ece6a"/>
+    </linearGradient>
+    <linearGradient id="iconBg" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e2230"/>
+      <stop offset="100%" stop-color="#11131c"/>
+    </linearGradient>
+    <linearGradient id="iconLens" x1="25" y1="30" x2="77" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7aa2f7" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#7aa2f7" stop-opacity="0.03"/>
+    </linearGradient>
+    <clipPath id="leftClip">
+      <rect x="0" y="0" width="164" height="312"/>
+    </clipPath>
+  </defs>
+
+  <rect x="0" y="0" width="493" height="312" fill="#ffffff"/>
+
+  <g clip-path="url(#leftClip)">
+    <rect x="0" y="0" width="164" height="312" fill="url(#dlgBg)"/>
+    <rect x="0" y="0" width="164" height="312" fill="url(#glowBlue)"/>
+    <rect x="0" y="0" width="164" height="312" fill="url(#glowGreen)"/>
+
+    <!-- Subtle decorative dot grid -->
+    <g fill="#7aa2f7" fill-opacity="0.10">
+      <circle cx="16" cy="20" r="1"/><circle cx="36" cy="20" r="1"/><circle cx="56" cy="20" r="1"/><circle cx="76" cy="20" r="1"/><circle cx="96" cy="20" r="1"/><circle cx="116" cy="20" r="1"/><circle cx="136" cy="20" r="1"/><circle cx="156" cy="20" r="1"/>
+      <circle cx="16" cy="40" r="1"/><circle cx="36" cy="40" r="1"/><circle cx="56" cy="40" r="1"/><circle cx="76" cy="40" r="1"/><circle cx="96" cy="40" r="1"/><circle cx="116" cy="40" r="1"/><circle cx="136" cy="40" r="1"/><circle cx="156" cy="40" r="1"/>
+      <circle cx="16" cy="272" r="1"/><circle cx="36" cy="272" r="1"/><circle cx="56" cy="272" r="1"/><circle cx="76" cy="272" r="1"/><circle cx="96" cy="272" r="1"/><circle cx="116" cy="272" r="1"/><circle cx="136" cy="272" r="1"/><circle cx="156" cy="272" r="1"/>
+      <circle cx="16" cy="292" r="1"/><circle cx="36" cy="292" r="1"/><circle cx="56" cy="292" r="1"/><circle cx="76" cy="292" r="1"/><circle cx="96" cy="292" r="1"/><circle cx="116" cy="292" r="1"/><circle cx="136" cy="292" r="1"/><circle cx="156" cy="292" r="1"/>
+    </g>
+
+    <!-- Stylized search-context card motif -->
+    <g opacity="0.28">
+      <rect x="18" y="224" width="128" height="62" rx="8" fill="#1a1f30" stroke="#3b4361" stroke-width="1"/>
+      <!-- Mini search pill -->
+      <rect x="26" y="232" width="112" height="11" rx="5.5" fill="#111521" stroke="#7aa2f7" stroke-opacity="0.55" stroke-width="0.9"/>
+      <circle cx="33" cy="237.5" r="2.2" fill="none" stroke="#7aa2f7" stroke-width="1.1"/>
+      <rect x="39" y="236" width="42" height="3" rx="1.5" fill="#9aa5ce"/>
+      <!-- Context match lines -->
+      <rect x="26" y="249" width="24" height="3.5" rx="1.75" fill="#565f89"/>
+      <rect x="54" y="249" width="52" height="3.5" rx="1.75" fill="#414868"/>
+      <rect x="26" y="258" width="16" height="4" rx="2" fill="#9ece6a"/>
+      <rect x="46" y="258" width="42" height="4" rx="2" fill="#f59e0b"/>
+      <rect x="92" y="258" width="38" height="4" rx="2" fill="#7aa2f7"/>
+      <rect x="26" y="268" width="32" height="3.5" rx="1.75" fill="#565f89"/>
+      <rect x="62" y="268" width="48" height="3.5" rx="1.75" fill="#414868"/>
+      <rect x="26" y="276" width="20" height="3" rx="1.5" fill="#bb9af7"/>
+    </g>
+
+    <!-- Main MyMagni emblem -->
+    <g transform="translate(40, 44) scale(0.65625)">
+      <rect x="8" y="12" width="116" height="116" rx="28" fill="#05070d" fill-opacity="0.55"/>
+      <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#iconBg)" stroke="#3d4663" stroke-width="2.8"/>
+      <path d="M84 41 H102" fill="none" stroke="#5c6a99" stroke-width="6.5" stroke-linecap="round"/>
+      <path d="M88 57 H106" fill="none" stroke="#9ece6a" stroke-width="8" stroke-linecap="round"/>
+      <path d="M84 73 H100" fill="none" stroke="#5c6a99" stroke-width="6.5" stroke-linecap="round"/>
+      <path d="M70 77 L91 98" fill="none" stroke="#7aa2f7" stroke-width="9.5" stroke-linecap="round"/>
+      <circle cx="50" cy="57" r="28" fill="url(#iconBg)"/>
+      <circle cx="50" cy="57" r="28" fill="url(#iconLens)" stroke="#7aa2f7" stroke-width="7.5"/>
+      <path d="M36 68 V46 L50 60 L64 46 V68" fill="none" stroke="#edf2f7" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+
+    <text x="82" y="158" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="21" font-weight="700" fill="#edf2f7" letter-spacing="0.4">MyMagni</text>
+    <text x="82" y="176" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="7.5" font-weight="600" fill="#9aa5ce" letter-spacing="0.4">FILES &#183; CONTENT &#183; OFFLINE DRIVES</text>
+
+    <rect x="27" y="191" width="52" height="16" rx="8" fill="#7aa2f7" fill-opacity="0.16" stroke="#7aa2f7" stroke-opacity="0.35" stroke-width="0.8"/>
+    <text x="53" y="202" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="8.5" font-weight="600" fill="#7aa2f7">Pure Rust</text>
+    <rect x="85" y="191" width="52" height="16" rx="8" fill="#9ece6a" fill-opacity="0.14" stroke="#9ece6a" stroke-opacity="0.35" stroke-width="0.8"/>
+    <text x="111" y="202" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="8.5" font-weight="600" fill="#9ece6a">Fast GPUI</text>
+  </g>
+
+  <rect x="162" y="0" width="2.5" height="312" fill="url(#edgeAccent)"/>
+</svg>
