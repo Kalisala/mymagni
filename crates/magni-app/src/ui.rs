@@ -43,6 +43,17 @@ const TEXT_LINE_NUM: u32 = 0x4ADE80;
 const MIN_LEFT_PANE_PX: f32 = 280.0;
 const MAX_LEFT_PANE_PX: f32 = 860.0;
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_AUTHOR: &str = "Kai fong Chang";
+const LICENSE_TEXT: &str = include_str!("../../../LICENSE");
+const THIRD_PARTY_NOTICES_TEXT: &str = include_str!("../../../THIRD_PARTY_NOTICES.txt");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AboutTab {
+    License,
+    ThirdPartyNotices,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveDropdown {
     Type,
@@ -238,6 +249,11 @@ pub struct MagniAppView {
     last_search_gen: u64,
     last_preview_gen: u64,
     toast_msg: Option<String>,
+    // About modal (License & Third-Party Notices)
+    show_about_modal: bool,
+    about_tab: AboutTab,
+    tpn_lines: Arc<Vec<String>>,
+    tpn_scroll: UniformListScrollHandle,
 }
 
 impl MagniAppView {
@@ -260,6 +276,13 @@ impl MagniAppView {
 
         let query_text = initial_query.unwrap_or_default();
         let end = query_text.len();
+
+        let tpn_lines: Arc<Vec<String>> = Arc::new(
+            THIRD_PARTY_NOTICES_TEXT
+                .lines()
+                .map(|l| l.to_string())
+                .collect(),
+        );
 
         let mut view = Self {
             focus_handle,
@@ -308,6 +331,10 @@ impl MagniAppView {
             last_search_gen: 0,
             last_preview_gen: 0,
             toast_msg: None,
+            show_about_modal: false,
+            about_tab: AboutTab::License,
+            tpn_lines,
+            tpn_scroll: UniformListScrollHandle::new(),
         };
 
         if !view.query_text.is_empty() {
@@ -329,6 +356,12 @@ impl MagniAppView {
                 self.pending_focus = true;
                 cx.notify();
             }
+            TrayEvent::ShowAbout => {
+                self.open_dropdown = None;
+                self.show_about_modal = true;
+                self.pending_focus = true;
+                cx.notify();
+            }
             TrayEvent::SyncAll => {
                 self.backend.sync_all_online();
                 cx.notify();
@@ -336,6 +369,19 @@ impl MagniAppView {
             TrayEvent::Quit => {
                 self.quit_app(cx);
             }
+        }
+    }
+
+    fn open_about_modal(&mut self, cx: &mut Context<Self>) {
+        self.open_dropdown = None;
+        self.show_about_modal = true;
+        cx.notify();
+    }
+
+    fn close_about_modal(&mut self, cx: &mut Context<Self>) {
+        if self.show_about_modal {
+            self.show_about_modal = false;
+            cx.notify();
         }
     }
 
@@ -1023,7 +1069,9 @@ impl MagniAppView {
                 }
             }
             "escape" => {
-                if self.open_dropdown.is_some() {
+                if self.show_about_modal {
+                    self.close_about_modal(cx);
+                } else if self.open_dropdown.is_some() {
                     self.close_dropdown(cx);
                 } else if !self.query_text.is_empty() {
                     self.clear_query(window, cx);
@@ -1193,13 +1241,21 @@ impl MagniAppView {
             .bg(rgb(BG_PANEL))
             .border_b_1()
             .border_color(rgb(BORDER_SUBTLE))
-            // Item 2: Brand logo replacing the "MyMagni" text pill (loaded directly from embedded PNG bytes)
+            // Item 2: Brand logo (click opens About & Third-Party Notices)
             .child(
                 div()
+                    .id("btn-logo-about")
                     .flex_shrink_0()
                     .size(px(34.0))
                     .rounded_md()
                     .overflow_hidden()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_about_modal(cx);
+                    }))
                     .child(img(self.logo_image.clone()).size(px(34.0))),
             )
             // Native IME-enabled Search Input Box with left Search SVG, right Searching Spinner SVG, and right Clear X SVG
@@ -1429,6 +1485,365 @@ impl MagniAppView {
                         None
                     }),
             )
+            // About / License / Third-Party Notices button
+            .child(
+                div()
+                    .id("btn-about")
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if self.show_about_modal {
+                        rgb(0x1E2E4A)
+                    } else {
+                        rgb(BG_INPUT)
+                    })
+                    .border_1()
+                    .border_color(if self.show_about_modal {
+                        rgb(ACCENT_BLUE)
+                    } else {
+                        rgb(BORDER_SUBTLE)
+                    })
+                    .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
+                    .text_xs()
+                    .text_color(if self.show_about_modal {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_SECONDARY)
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_about_modal(cx);
+                    }))
+                    .child(
+                        svg()
+                            .path("icons/info.svg")
+                            .size(px(14.0))
+                            .text_color(if self.show_about_modal {
+                                rgb(ACCENT_BLUE)
+                            } else {
+                                rgb(TEXT_SECONDARY)
+                            }),
+                    )
+                    .child("About"),
+            )
+    }
+
+    fn render_about_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_license = self.about_tab == AboutTab::License;
+        let tpn_lines = Arc::clone(&self.tpn_lines);
+        let tpn_count = tpn_lines.len();
+
+        deferred(
+            div()
+                .id("about-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x05070DC8))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_about_modal(cx);
+                }))
+                .child(
+                    div()
+                        .id("about-modal-card")
+                        .w(px(640.0))
+                        .max_w(px(680.0))
+                        .p_5()
+                        .rounded_lg()
+                        .bg(rgb(BG_PANEL))
+                        .border_1()
+                        .border_color(rgb(0x343B52))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        // Header row: Logo + Title + Version pill + Close X
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            div()
+                                                .size(px(36.0))
+                                                .rounded_md()
+                                                .overflow_hidden()
+                                                .child(img(self.logo_image.clone()).size(px(36.0))),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_base()
+                                                                .text_color(rgb(TEXT_PRIMARY))
+                                                                .child("MyMagni"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px_2()
+                                                                .py_0p5()
+                                                                .rounded_full()
+                                                                .bg(rgb(0x1B263B))
+                                                                .border_1()
+                                                                .border_color(rgb(0x2F4670))
+                                                                .text_xs()
+                                                                .text_color(rgb(ACCENT_BLUE))
+                                                                .child(format!("v{APP_VERSION}")),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(TEXT_SECONDARY))
+                                                        .child(format!(
+                                                            "Author: {APP_AUTHOR} · License: MIT · Pure Rust + GPUI"
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-about-close-x")
+                                        .size(px(26.0))
+                                        .rounded_md()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0x252D40)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_about_modal(cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/close.svg")
+                                                .size(px(14.0))
+                                                .text_color(rgb(TEXT_SECONDARY)),
+                                        ),
+                                ),
+                        )
+                        // Tab switcher: License | Third-Party Notices
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("about-tab-license")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .bg(if is_license {
+                                            rgb(ACCENT_BLUE)
+                                        } else {
+                                            rgb(BG_INPUT)
+                                        })
+                                        .border_1()
+                                        .border_color(if is_license {
+                                            rgb(ACCENT_BLUE)
+                                        } else {
+                                            rgb(BORDER_SUBTLE)
+                                        })
+                                        .text_color(if is_license {
+                                            rgb(0xFFFFFF)
+                                        } else {
+                                            rgb(TEXT_SECONDARY)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.about_tab = AboutTab::License;
+                                            cx.notify();
+                                        }))
+                                        .child("License"),
+                                )
+                                .child(
+                                    div()
+                                        .id("about-tab-tpn")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .bg(if !is_license {
+                                            rgb(ACCENT_BLUE)
+                                        } else {
+                                            rgb(BG_INPUT)
+                                        })
+                                        .border_1()
+                                        .border_color(if !is_license {
+                                            rgb(ACCENT_BLUE)
+                                        } else {
+                                            rgb(BORDER_SUBTLE)
+                                        })
+                                        .text_color(if !is_license {
+                                            rgb(0xFFFFFF)
+                                        } else {
+                                            rgb(TEXT_SECONDARY)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.about_tab = AboutTab::ThirdPartyNotices;
+                                            cx.notify();
+                                        }))
+                                        .child("Third-Party Notices"),
+                                ),
+                        )
+                        // Scrollable content body
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(330.0))
+                                .rounded_md()
+                                .bg(rgb(BG_SNIPPET))
+                                .border_1()
+                                .border_color(rgb(BORDER_SUBTLE))
+                                .p_3()
+                                .overflow_hidden()
+                                .child(if is_license {
+                                    div()
+                                        .id("about-license-scroll")
+                                        .size_full()
+                                        .overflow_y_scroll()
+                                        .text_xs()
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child(LICENSE_TEXT)
+                                        .into_any_element()
+                                } else {
+                                    uniform_list(
+                                        "about-tpn-list",
+                                        tpn_count,
+                                        move |range, _window, _cx| {
+                                            range
+                                                .map(|ix| {
+                                                    let line = tpn_lines
+                                                        .get(ix)
+                                                        .map(String::as_str)
+                                                        .unwrap_or("");
+                                                    let color = if line.starts_with("1. ")
+                                                        || line.starts_with("2. ")
+                                                        || line.starts_with("MyMagni")
+                                                    {
+                                                        rgb(ACCENT_BLUE)
+                                                    } else if line.starts_with("- ") {
+                                                        rgb(TEXT_PRIMARY)
+                                                    } else if line.starts_with("---")
+                                                        || line.starts_with("===")
+                                                    {
+                                                        rgb(0x3B455E)
+                                                    } else {
+                                                        rgb(TEXT_SECONDARY)
+                                                    };
+                                                    div()
+                                                        .w(px(572.0))
+                                                        .h(px(18.0))
+                                                        .text_xs()
+                                                        .line_height(px(18.0))
+                                                        .text_color(color)
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .child(line.to_string())
+                                                })
+                                                .collect()
+                                        },
+                                    )
+                                    .track_scroll(self.tpn_scroll.clone())
+                                    .size_full()
+                                    .into_any_element()
+                                }),
+                        )
+                        // Footer actions: Copy + Close
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .id("btn-about-copy")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(BG_INPUT))
+                                        .border_1()
+                                        .border_color(rgb(BORDER_SUBTLE))
+                                        .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if is_license {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    LICENSE_TEXT.to_string(),
+                                                ));
+                                                this.toast_msg =
+                                                    Some("Copied MIT License to clipboard".into());
+                                            } else {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    THIRD_PARTY_NOTICES_TEXT.to_string(),
+                                                ));
+                                                this.toast_msg = Some(
+                                                    "Copied Third-Party Notices to clipboard"
+                                                        .into(),
+                                                );
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(if is_license {
+                                            "Copy License"
+                                        } else {
+                                            "Copy Third-Party Notices"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-about-close")
+                                        .px_3p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(ACCENT_BLUE))
+                                        .text_xs()
+                                        .text_color(rgb(0xFFFFFF))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_about_modal(cx);
+                                        }))
+                                        .child("Close"),
+                                ),
+                        ),
+                ),
+        )
     }
 
     fn render_dropdown_menu(
@@ -3298,6 +3713,11 @@ impl Render for MagniAppView {
                     .child(self.render_preview_pane(cx)),
             )
             .child(self.render_status_bar())
+            .children(if self.show_about_modal {
+                Some(self.render_about_modal(cx))
+            } else {
+                None
+            })
     }
 }
 

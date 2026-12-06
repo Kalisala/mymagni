@@ -65,6 +65,22 @@
                     Source="$(var.CargoTargetBinDir)\magnid.exe"
                     KeyPath="yes" />
             </Component>
+
+            <Component Id="LicenseFile" Guid="*">
+                <File
+                    Id="LicenseTxt"
+                    Name="LICENSE"
+                    Source="LICENSE"
+                    KeyPath="yes" />
+            </Component>
+
+            <Component Id="ThirdPartyNoticesFile" Guid="*">
+                <File
+                    Id="ThirdPartyNoticesTxt"
+                    Name="THIRD_PARTY_NOTICES.txt"
+                    Source="THIRD_PARTY_NOTICES.txt"
+                    KeyPath="yes" />
+            </Component>
         </ComponentGroup>
 
         <!-- Optional: Metadata-only NTFS MFT / USN Journal Windows Service for instant millisecond diffs -->

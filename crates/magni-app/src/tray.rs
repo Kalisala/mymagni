@@ -2,6 +2,7 @@
 pub enum TrayEvent {
     /// Global hotkey or tray left-click toggled the window (true = now visible).
     WindowShown,
+    ShowAbout,
     SyncAll,
     Quit,
 }
@@ -53,7 +54,8 @@ mod imp {
     const MENU_OPEN: usize = 1001;
     const MENU_STATUS: usize = 1002;
     const MENU_SYNC: usize = 1003;
-    const MENU_QUIT: usize = 1004;
+    const MENU_ABOUT: usize = 1004;
+    const MENU_QUIT: usize = 1005;
 
     const TRAY_IDLE_BGRA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray_idle.bgra"));
     const TRAY_ANIM_BGRA: [&[u8]; 8] = [
@@ -363,12 +365,14 @@ mod imp {
                 "Status: Live watching active"
             });
             let sync_label = to_wide_null("Sync All Folders Now");
+            let about_label = to_wide_null("About MyMagni");
             let quit_label = to_wide_null("Quit MyMagni");
 
             AppendMenuW(menu, MF_STRING, MENU_OPEN, open_label.as_ptr());
             AppendMenuW(menu, MF_STRING | MF_GRAYED, MENU_STATUS, status_label.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, MENU_SYNC, sync_label.as_ptr());
+            AppendMenuW(menu, MF_STRING, MENU_ABOUT, about_label.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, MENU_QUIT, quit_label.as_ptr());
 
@@ -434,6 +438,12 @@ mod imp {
                             }
                             MENU_SYNC => {
                                 let _ = tl.shared.lock().evt_tx.send(TrayEvent::SyncAll);
+                            }
+                            MENU_ABOUT => {
+                                if let Some(app_hwnd) = find_app_hwnd() {
+                                    show_and_focus_hwnd(app_hwnd);
+                                }
+                                let _ = tl.shared.lock().evt_tx.send(TrayEvent::ShowAbout);
                             }
                             MENU_QUIT => {
                                 let _ = tl.shared.lock().evt_tx.send(TrayEvent::Quit);
