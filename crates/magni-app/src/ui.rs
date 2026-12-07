@@ -2423,6 +2423,7 @@ impl MagniAppView {
                                             })
                                             .text_xs()
                                             .text_color(rgb(TEXT_SECONDARY))
+                                            .whitespace_nowrap()
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.open_dropdown = None;
@@ -2444,6 +2445,7 @@ impl MagniAppView {
                                         .hover(|s| s.border_color(rgb(0xEF4444)))
                                         .text_xs()
                                         .text_color(rgb(0xFCA5A5))
+                                        .whitespace_nowrap()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.backend.remove_volume(vid_remove.clone());
@@ -2464,7 +2466,7 @@ impl MagniAppView {
                 .child(
                     div()
                         .id("folders-manager-panel")
-                        .w(px(520.0))
+                        .w(px(560.0))
                         .rounded_md()
                         .bg(rgb(0x181D29))
                         .border_1()
@@ -2487,9 +2489,11 @@ impl MagniAppView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap_2()
+                                .gap_3()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap_0p5()
@@ -2497,27 +2501,30 @@ impl MagniAppView {
                                             div()
                                                 .text_xs()
                                                 .text_color(rgb(TEXT_PRIMARY))
+                                                .truncate()
                                                 .child("Indexed Folders & Drives"),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(rgb(TEXT_MUTED))
+                                                .truncate()
                                                 .child(format!(
-                                                    "Live auto-watching {} active source(s) + auto delta sync on launch",
-                                                    watchers_active
+                                                    "Watching {watchers_active} active source(s) · live diff enabled"
                                                 )),
                                         ),
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
                                         .child(
                                             div()
                                                 .id("panel-sync-all")
-                                                .px_2()
+                                                .flex_shrink_0()
+                                                .px_2p5()
                                                 .py_1()
                                                 .rounded_sm()
                                                 .bg(rgb(BG_INPUT))
@@ -2526,6 +2533,7 @@ impl MagniAppView {
                                                 .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
                                                 .text_xs()
                                                 .text_color(rgb(TEXT_SECONDARY))
+                                                .whitespace_nowrap()
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.open_dropdown = None;
@@ -2541,12 +2549,14 @@ impl MagniAppView {
                                         .child(
                                             div()
                                                 .id("panel-add-folder")
+                                                .flex_shrink_0()
                                                 .px_2p5()
                                                 .py_1()
                                                 .rounded_sm()
                                                 .bg(rgb(ACCENT_BLUE))
                                                 .text_xs()
                                                 .text_color(rgb(0xFFFFFF))
+                                                .whitespace_nowrap()
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.open_dropdown = None;

@@ -3311,7 +3311,7 @@ checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
 
 [[package]]
 name = "magni-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3333,7 +3333,7 @@ dependencies = [
 
 [[package]]
 name = "magni-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3347,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "magni-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -3356,7 +3356,7 @@ dependencies = [
 
 [[package]]
 name = "magni-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3371,7 +3371,7 @@ dependencies = [
 
 [[package]]
 name = "magni-extract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "lopdf",
@@ -3386,7 +3386,7 @@ dependencies = [
 
 [[package]]
 name = "magni-fs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3402,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "magni-index"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3424,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "magni-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3438,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "magni-usn-svc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
