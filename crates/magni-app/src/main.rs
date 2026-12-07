@@ -2,6 +2,9 @@
 
 mod assets;
 mod backend;
+mod i18n;
+mod prefs;
+mod theme;
 mod tray;
 mod ui;
 
@@ -11,10 +14,13 @@ use gpui::{
     App, Application, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, prelude::*,
     px, size,
 };
+use i18n::Locale;
 use magni_core::MagniConfig;
+use prefs::UiPrefs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use theme::ThemeMode;
 use tray::TrayHandle;
 use ui::MagniAppView;
 
@@ -35,6 +41,14 @@ struct Args {
     /// Optional initial search query on launch.
     #[arg(short = 'q', long)]
     query: Option<String>,
+
+    /// Override UI color theme (`dark` or `light`).
+    #[arg(long)]
+    theme: Option<ThemeMode>,
+
+    /// Override UI language (`en` or `zh-TW`).
+    #[arg(long)]
+    lang: Option<Locale>,
 
     /// Start minimized to the Windows system tray (quiet live-watcher mode).
     #[arg(long)]
@@ -57,10 +71,18 @@ fn main() {
     if let Some(pipe) = args.pipe {
         config.pipe_name = pipe;
     }
+    let prefs = UiPrefs::load(&config.data_dir);
+    let initial_theme = prefs.effective_theme(args.theme);
+    let initial_locale = prefs.effective_locale(args.lang);
+    tracing::info!(
+        theme = ?initial_theme,
+        locale = initial_locale.code(),
+        "starting MyMagni"
+    );
     let initial_query = args.query;
     let start_minimized = args.minimized;
 
-    let (tray_handle, tray_rx) = TrayHandle::spawn();
+    let (tray_handle, tray_rx) = TrayHandle::spawn(initial_locale);
     let tray_rx = std::sync::Mutex::new(Some(tray_rx));
     let allow_quit = Arc::new(AtomicBool::new(false));
 
@@ -71,7 +93,7 @@ fn main() {
             let window_opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("MyMagni — Ultra-Fast Machine Search".into()),
+                    title: Some(initial_locale.t().window_title.into()),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
@@ -97,10 +119,14 @@ fn main() {
                     }
                 });
 
+                tray_for_win.set_window_dark_mode(initial_theme.is_dark());
+
                 let view = cx.new(|cx| {
                     MagniAppView::new(
                         config.clone(),
                         initial_query.clone(),
+                        initial_theme,
+                        initial_locale,
                         tray_for_win.clone(),
                         rx_opt,
                         Arc::clone(&allow_quit_for_win),

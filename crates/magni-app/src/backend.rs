@@ -34,6 +34,36 @@ enum IndexerCmd {
     SyncAllOnline,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexingStage {
+    CheckingDiff,
+    ScanningFiles,
+    IndexingContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewNote {
+    OfflineDrive,
+    DirectoryListing(usize),
+    UnsupportedRichOrBinary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexingSummaryDetail {
+    UsnDiff {
+        via_service: bool,
+        changed: u64,
+        removed: u64,
+        raw_events: u64,
+    },
+    ScanDiff {
+        backend: Option<String>,
+        added: u64,
+        updated: u64,
+        removed: u64,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     SearchResult {
@@ -45,14 +75,14 @@ pub enum BackendEvent {
         gen_id: u64,
         full_path: String,
         lines: Vec<String>,
-        note: Option<String>,
+        note: Option<PreviewNote>,
     },
     IndexingStarted {
         path: PathBuf,
     },
     IndexingProgress {
         path: PathBuf,
-        stage: String,
+        stage: IndexingStage,
         done: u64,
         total: u64,
     },
@@ -61,7 +91,7 @@ pub enum BackendEvent {
         files_indexed: u64,
         content_indexed: u64,
         elapsed_ms: u64,
-        detail: Option<String>,
+        detail: Option<IndexingSummaryDetail>,
         error: Option<String>,
     },
     VolumeRemoved {
@@ -494,7 +524,7 @@ fn try_read_usn_path_deltas(
     drive: char,
     cursor: &UsnCursor,
     scope_root: &Path,
-) -> Option<(UsnPathDeltaBatch, &'static str)> {
+) -> Option<(UsnPathDeltaBatch, bool)> {
     // 1) Try elevated `magni-usn-svc` Named Pipe bridge first (zero-admin GUI!)
     if let Ok(UsnResponse::PathDeltas(batch)) = rt.block_on(send_usn_request(
         DEFAULT_USN_PIPE,
@@ -506,7 +536,7 @@ fn try_read_usn_path_deltas(
             excluded_dir_names: config.excluded_dir_names.clone(),
         },
     )) {
-        return Some((batch, "USN diff (service)"));
+        return Some((batch, true));
     }
 
     // 2) Try direct IOCTL (works when `mymagni` is run elevated)
@@ -517,7 +547,7 @@ fn try_read_usn_path_deltas(
         scope_root,
         ignore,
     ) {
-        return Some((batch, "USN diff (direct)"));
+        return Some((batch, false));
     }
 
     None
@@ -559,10 +589,10 @@ fn run_index_path(
     shared: &SharedStandalone,
     path: &Path,
     evt_tx: &Sender<BackendEvent>,
-) -> anyhow::Result<(u64, u64, u64, Option<String>)> {
+) -> anyhow::Result<(u64, u64, u64, Option<IndexingSummaryDetail>)> {
     let _ = evt_tx.send(BackendEvent::IndexingProgress {
         path: path.to_path_buf(),
-        stage: "Checking diff...".into(),
+        stage: IndexingStage::CheckingDiff,
         done: 0,
         total: 0,
     });
@@ -586,10 +616,12 @@ fn run_index_path(
                     .unwrap_or(0);
                 let elapsed = s.scan_elapsed_ms
                     + s.content.as_ref().map(|c| c.elapsed_ms).unwrap_or(0);
-                let detail = Some(format!(
-                    "{}: +{} ~{} -{}",
-                    s.scan_backend, s.added, s.updated, s.removed
-                ));
+                let detail = Some(IndexingSummaryDetail::ScanDiff {
+                    backend: Some(s.scan_backend),
+                    added: s.added,
+                    updated: s.updated,
+                    removed: s.removed,
+                });
                 return Ok((files, content, elapsed, detail));
             }
             IpcResponse::Error { message } => anyhow::bail!(message),
@@ -607,7 +639,7 @@ fn run_index_path(
     if is_ntfs && st.mgr.has_volume(&vol.id) {
         if let Some(drive) = drive_letter_of_path(root_path) {
             if let Ok(Some(saved_cursor)) = st.usn_cursors.load(&vol.id) {
-                if let Some((batch, label)) =
+                if let Some((batch, via_service)) =
                     try_read_usn_path_deltas(rt, config, &ignore, drive, &saved_cursor, root_path)
                 {
                     if matches!(batch.status, UsnDeltaStatus::Ok) {
@@ -654,10 +686,12 @@ fn run_index_path(
                         let total_ms = batch.elapsed_ms + start_apply.elapsed().as_millis() as u64;
                         let alive = st.mgr.volume_file_count(&vol.id);
                         let content_docs = st.mgr.status().content_docs;
-                        let detail = Some(format!(
-                            "{label}: {} changed, {} removed ({} raw USN events)",
-                            changed, removed, batch.raw_events
-                        ));
+                        let detail = Some(IndexingSummaryDetail::UsnDiff {
+                            via_service,
+                            changed,
+                            removed,
+                            raw_events: batch.raw_events,
+                        });
                         return Ok((alive, content_docs, total_ms, detail));
                     }
                 }
@@ -675,7 +709,7 @@ fn run_index_path(
 
     let _ = evt_tx.send(BackendEvent::IndexingProgress {
         path: path.to_path_buf(),
-        stage: "Scanning files...".into(),
+        stage: IndexingStage::ScanningFiles,
         done: 0,
         total: 0,
     });
@@ -694,7 +728,7 @@ fn run_index_path(
             if total > 0 {
                 let _ = evt_tx.send(BackendEvent::IndexingProgress {
                     path: path_owned.clone(),
-                    stage: "Indexing new/changed files".into(),
+                    stage: IndexingStage::IndexingContent,
                     done,
                     total,
                 });
@@ -708,10 +742,12 @@ fn run_index_path(
 
     st.ensure_watching_all_online();
 
-    let detail = Some(format!(
-        "Scan diff: +{} ~{} -{}",
-        delta.added, delta.updated, delta.removed
-    ));
+    let detail = Some(IndexingSummaryDetail::ScanDiff {
+        backend: None,
+        added: delta.added,
+        updated: delta.updated,
+        removed: delta.removed,
+    });
     Ok((
         delta.added + delta.updated + delta.unchanged,
         cstats.indexed + cstats.unchanged,
@@ -776,12 +812,9 @@ fn fetch_status(
     )
 }
 
-fn load_file_preview(full_path: &str, online: bool) -> (Vec<String>, Option<String>) {
+fn load_file_preview(full_path: &str, online: bool) -> (Vec<String>, Option<PreviewNote>) {
     if !online {
-        return (
-            Vec::new(),
-            Some("Drive is currently offline. Connect the drive to preview raw file contents.".into()),
-        );
+        return (Vec::new(), Some(PreviewNote::OfflineDrive));
     }
     let path = Path::new(full_path);
     if path.is_dir() {
@@ -798,7 +831,7 @@ fn load_file_preview(full_path: &str, online: bool) -> (Vec<String>, Option<Stri
             }
         }
         entries.sort();
-        return (entries, Some("Directory listing (first 80 entries)".into()));
+        return (entries, Some(PreviewNote::DirectoryListing(80)));
     }
 
     match read_text_file(path, 512 * 1024) {
@@ -820,10 +853,7 @@ fn load_file_preview(full_path: &str, online: bool) -> (Vec<String>, Option<Stri
                 .collect();
             (lines, None)
         }
-        None => (
-            Vec::new(),
-            Some("Binary, oversized, or rich document — use Content/Regex mode for cached snippet preview.".into()),
-        ),
+        None => (Vec::new(), Some(PreviewNote::UnsupportedRichOrBinary)),
     }
 }
 

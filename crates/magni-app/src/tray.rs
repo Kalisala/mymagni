@@ -10,6 +10,7 @@ pub enum TrayEvent {
 #[cfg(windows)]
 mod imp {
     use super::TrayEvent;
+    use crate::i18n::Locale;
     use parking_lot::Mutex;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -17,6 +18,9 @@ mod imp {
     use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         BI_BITFIELDS, BITMAPV5HEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
     };
@@ -35,7 +39,9 @@ mod imp {
         GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId,
         HICON, ICONINFO, IsIconic, IsWindowVisible, KillTimer, MF_GRAYED, MF_SEPARATOR, MF_STRING,
         MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-        SetForegroundWindow, SetTimer, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+        TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_COMMAND,
         WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
         WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
@@ -73,6 +79,7 @@ mod imp {
         indexing: bool,
         tooltip: String,
         hotkey_label: String,
+        locale: Locale,
         evt_tx: Sender<TrayEvent>,
     }
 
@@ -95,12 +102,13 @@ mod imp {
     }
 
     impl TrayHandle {
-        pub fn spawn() -> (Self, Receiver<TrayEvent>) {
+        pub fn spawn(locale: Locale) -> (Self, Receiver<TrayEvent>) {
             let (evt_tx, evt_rx) = mpsc::channel();
             let shared = Arc::new(Mutex::new(SharedState {
                 indexing: false,
-                tooltip: "MyMagni — Ready (Alt+Space)".into(),
+                tooltip: locale.tray_tooltip_ready("Alt+Space"),
                 hotkey_label: "Alt+Space".into(),
+                locale,
                 evt_tx,
             }));
 
@@ -110,6 +118,41 @@ mod imp {
                 .spawn(move || run_tray_loop(shared_bg));
 
             (Self { shared }, evt_rx)
+        }
+
+        pub fn set_locale(&self, locale: Locale) {
+            let mut st = self.shared.lock();
+            st.locale = locale;
+        }
+
+        pub fn set_window_dark_mode(&self, is_dark: bool) -> bool {
+            if let Some(hwnd) = find_app_hwnd() {
+                let value: BOOL = if is_dark { 1 } else { 0 };
+                unsafe {
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                        &value as *const BOOL as *const core::ffi::c_void,
+                        std::mem::size_of::<BOOL>() as u32,
+                    );
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_FRAMECHANGED
+                            | SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOACTIVATE,
+                    );
+                }
+                true
+            } else {
+                false
+            }
         }
 
         pub fn hotkey_label(&self) -> String {
@@ -347,10 +390,11 @@ mod imp {
     }
 
     fn show_context_menu(tl: &ThreadLocalTray) {
-        let (indexing, hotkey_label) = {
+        let (indexing, hotkey_label, locale) = {
             let st = tl.shared.lock();
-            (st.indexing, st.hotkey_label.clone())
+            (st.indexing, st.hotkey_label.clone(), st.locale)
         };
+        let strings = locale.t();
 
         unsafe {
             let menu = CreatePopupMenu();
@@ -358,15 +402,15 @@ mod imp {
                 return;
             }
 
-            let open_label = to_wide_null(&format!("Open MyMagni ({hotkey_label})"));
+            let open_label = to_wide_null(&locale.tray_open(&hotkey_label));
             let status_label = to_wide_null(if indexing {
-                "Status: Indexing changes..."
+                strings.tray_status_indexing
             } else {
-                "Status: Live watching active"
+                strings.tray_status_watching
             });
-            let sync_label = to_wide_null("Sync All Folders Now");
-            let about_label = to_wide_null("About MyMagni");
-            let quit_label = to_wide_null("Quit MyMagni");
+            let sync_label = to_wide_null(strings.tray_sync_all);
+            let about_label = to_wide_null(strings.tray_about);
+            let quit_label = to_wide_null(strings.tray_quit);
 
             AppendMenuW(menu, MF_STRING, MENU_OPEN, open_label.as_ptr());
             AppendMenuW(menu, MF_STRING | MF_GRAYED, MENU_STATUS, status_label.as_ptr());
@@ -551,7 +595,8 @@ mod imp {
                 let mut st = shared.lock();
                 st.hotkey_label = hotkey_label.clone();
                 if !st.indexing {
-                    st.tooltip = format!("MyMagni — Ready ({hotkey_label})");
+                    let loc = st.locale;
+                    st.tooltip = loc.tray_tooltip_ready(&hotkey_label);
                 }
             }
 
@@ -603,15 +648,20 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::TrayEvent;
+    use crate::i18n::Locale;
     use std::sync::mpsc::{self, Receiver};
 
     #[derive(Clone)]
     pub struct TrayHandle;
 
     impl TrayHandle {
-        pub fn spawn() -> (Self, Receiver<TrayEvent>) {
+        pub fn spawn(_locale: Locale) -> (Self, Receiver<TrayEvent>) {
             let (_tx, rx) = mpsc::channel();
             (Self, rx)
+        }
+        pub fn set_locale(&self, _locale: Locale) {}
+        pub fn set_window_dark_mode(&self, _is_dark: bool) -> bool {
+            true
         }
         pub fn hotkey_label(&self) -> String {
             "Alt+Space".into()

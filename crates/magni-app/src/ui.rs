@@ -1,5 +1,11 @@
 use crate::assets::logo_image;
-use crate::backend::{BackendEvent, SearchBackend, open_path_default, reveal_in_file_manager};
+use crate::backend::{
+    BackendEvent, IndexingStage, PreviewNote, SearchBackend, open_path_default,
+    reveal_in_file_manager,
+};
+use crate::i18n::Locale;
+use crate::prefs::UiPrefs;
+use crate::theme::{ThemeMode, ThemePalette};
 use crate::tray::{TrayEvent, TrayHandle};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use gpui::{
@@ -23,23 +29,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-// Dark Obsidian / Tokyo-Night inspired palette
-const BG_WINDOW: u32 = 0x0F1117;
-const BG_PANEL: u32 = 0x151922;
-const BG_INPUT: u32 = 0x1B202C;
-const BG_SELECTED: u32 = 0x1F283D;
-const BG_HOVER: u32 = 0x1A202E;
-const BG_SNIPPET: u32 = 0x11151F;
-const BORDER_SUBTLE: u32 = 0x262D3F;
-const ACCENT_BLUE: u32 = 0x3B82F6;
-const ACCENT_VIOLET: u32 = 0x8B5CF6;
-const ACCENT_EMERALD: u32 = 0x10B981;
-const ACCENT_AMBER: u32 = 0xF59E0B;
-const TEXT_PRIMARY: u32 = 0xE6EAF2;
-const TEXT_SECONDARY: u32 = 0x94A0B8;
-const TEXT_MUTED: u32 = 0x5C667D;
-const TEXT_LINE_NUM: u32 = 0x4ADE80;
-
 const MIN_LEFT_PANE_PX: f32 = 280.0;
 const MAX_LEFT_PANE_PX: f32 = 860.0;
 
@@ -62,6 +51,7 @@ enum ActiveDropdown {
     Sort,
     Context,
     Folders,
+    Language,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,25 +74,27 @@ impl DatePreset {
         Self::OlderThanYear,
     ];
 
-    fn trigger_label(self) -> &'static str {
+    fn trigger_label(self, locale: Locale) -> &'static str {
+        let s = locale.t();
         match self {
-            Self::Any => "Date: Any",
-            Self::Today => "Date: Today",
-            Self::Past7Days => "Date: Past 7d",
-            Self::Past30Days => "Date: Past 30d",
-            Self::PastYear => "Date: Past 1y",
-            Self::OlderThanYear => "Date: >1y old",
+            Self::Any => s.date_trigger_any,
+            Self::Today => s.date_trigger_today,
+            Self::Past7Days => s.date_trigger_7d,
+            Self::Past30Days => s.date_trigger_30d,
+            Self::PastYear => s.date_trigger_1y,
+            Self::OlderThanYear => s.date_trigger_older,
         }
     }
 
-    fn menu_label(self) -> &'static str {
+    fn menu_label(self, locale: Locale) -> &'static str {
+        let s = locale.t();
         match self {
-            Self::Any => "Any Time",
-            Self::Today => "Today",
-            Self::Past7Days => "Past 7 Days",
-            Self::Past30Days => "Past 30 Days",
-            Self::PastYear => "Past Year",
-            Self::OlderThanYear => "Older than 1 Year",
+            Self::Any => s.date_menu_any,
+            Self::Today => s.date_menu_today,
+            Self::Past7Days => s.date_menu_7d,
+            Self::Past30Days => s.date_menu_30d,
+            Self::PastYear => s.date_menu_1y,
+            Self::OlderThanYear => s.date_menu_older,
         }
     }
 
@@ -146,25 +138,27 @@ impl SizePreset {
         Self::Huge,
     ];
 
-    fn trigger_label(self) -> &'static str {
+    fn trigger_label(self, locale: Locale) -> &'static str {
+        let s = locale.t();
         match self {
-            Self::Any => "Size: Any",
-            Self::Tiny => "Size: <10 KB",
-            Self::Small => "Size: 10 KB–1 MB",
-            Self::Medium => "Size: 1–10 MB",
-            Self::Large => "Size: 10–100 MB",
-            Self::Huge => "Size: >100 MB",
+            Self::Any => s.size_trigger_any,
+            Self::Tiny => s.size_trigger_tiny,
+            Self::Small => s.size_trigger_small,
+            Self::Medium => s.size_trigger_medium,
+            Self::Large => s.size_trigger_large,
+            Self::Huge => s.size_trigger_huge,
         }
     }
 
-    fn menu_label(self) -> &'static str {
+    fn menu_label(self, locale: Locale) -> &'static str {
+        let s = locale.t();
         match self {
-            Self::Any => "Any Size",
-            Self::Tiny => "Tiny (< 10 KB)",
-            Self::Small => "Small (10 KB – 1 MB)",
-            Self::Medium => "Medium (1 – 10 MB)",
-            Self::Large => "Large (10 – 100 MB)",
-            Self::Huge => "Huge (> 100 MB)",
+            Self::Any => s.size_menu_any,
+            Self::Tiny => s.size_menu_tiny,
+            Self::Small => s.size_menu_small,
+            Self::Medium => s.size_menu_medium,
+            Self::Large => s.size_menu_large,
+            Self::Huge => s.size_menu_huge,
         }
     }
 
@@ -194,17 +188,21 @@ impl SizePreset {
 #[derive(Debug, Clone)]
 struct IndexingProgressState {
     path: PathBuf,
-    stage: String,
+    stage: IndexingStage,
     done: u64,
     total: u64,
 }
 
 pub struct MagniAppView {
     focus_handle: FocusHandle,
+    data_dir: PathBuf,
+    theme: ThemeMode,
+    locale: Locale,
     backend: SearchBackend,
     tray: TrayHandle,
     allow_quit: Arc<AtomicBool>,
     pending_focus: bool,
+    titlebar_theme_synced: bool,
     logo_image: Arc<Image>,
     // Native IME-aware text state
     query_text: String,
@@ -245,7 +243,7 @@ pub struct MagniAppView {
     startup_sync_done: bool,
     preview_path: Option<String>,
     preview_lines: Vec<String>,
-    preview_note: Option<String>,
+    preview_note: Option<PreviewNote>,
     last_search_gen: u64,
     last_preview_gen: u64,
     toast_msg: Option<String>,
@@ -257,15 +255,19 @@ pub struct MagniAppView {
 }
 
 impl MagniAppView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: MagniConfig,
         initial_query: Option<String>,
+        theme: ThemeMode,
+        locale: Locale,
         tray: TrayHandle,
         tray_rx: Option<Receiver<TrayEvent>>,
         allow_quit: Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let data_dir = config.data_dir.clone();
         let (backend, evt_rx) = SearchBackend::spawn(config);
         backend.refresh_status();
 
@@ -286,10 +288,14 @@ impl MagniAppView {
 
         let mut view = Self {
             focus_handle,
+            data_dir,
+            theme,
+            locale,
             backend,
             tray,
             allow_quit,
             pending_focus: false,
+            titlebar_theme_synced: false,
             logo_image: logo_image(),
             query_text,
             selected_range: end..end,
@@ -341,6 +347,47 @@ impl MagniAppView {
             view.trigger_search();
         }
         view
+    }
+
+    fn palette(&self) -> ThemePalette {
+        self.theme.palette()
+    }
+
+    fn save_prefs(&self) {
+        let prefs = UiPrefs {
+            theme: Some(self.theme),
+            locale: Some(self.locale),
+        };
+        prefs.save(&self.data_dir);
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme = self.theme.toggle();
+        self.titlebar_theme_synced = self.tray.set_window_dark_mode(self.theme.is_dark());
+        self.save_prefs();
+        self.toast_msg = Some(self.locale.theme_toast(self.theme));
+        cx.notify();
+    }
+
+    fn set_locale(&mut self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dropdown = None;
+        if self.locale != locale {
+            self.locale = locale;
+            self.tray.set_locale(locale);
+            window.set_window_title(locale.t().window_title);
+            let hotkey = self.tray.hotkey_label();
+            if let Some(status) = &self.status {
+                self.tray.set_idle_tooltip(
+                    locale.tray_tooltip_live_watching(status.total_files, &hotkey),
+                );
+            } else {
+                self.tray
+                    .set_idle_tooltip(locale.tray_tooltip_ready(&hotkey));
+            }
+            self.save_prefs();
+            self.toast_msg = None;
+        }
+        cx.notify();
     }
 
     fn quit_app(&mut self, cx: &mut Context<Self>) {
@@ -405,17 +452,7 @@ impl MagniAppView {
     }
 
     fn placeholder_text(&self) -> &'static str {
-        match self.mode {
-            QueryMode::Content => {
-                "Search file contents (supports IME/Chinese, ext:rs,pdf, in:folder)..."
-            }
-            QueryMode::Regex => {
-                "Regex search with trigram acceleration (e.g. fn\\s+parse_\\w+)..."
-            }
-            QueryMode::Filename | QueryMode::Hybrid => {
-                "Instant filename search (e.g. invoice 2026 ext:pdf -draft)..."
-            }
-        }
+        self.locale.placeholder(self.mode)
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
@@ -607,11 +644,13 @@ impl MagniAppView {
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                self.tray
-                    .set_indexing(true, format!("MyMagni — Indexing {folder_name}..."));
+                self.tray.set_indexing(
+                    true,
+                    self.locale.tray_tooltip_indexing_folder(&folder_name),
+                );
                 self.indexing_progress = Some(IndexingProgressState {
                     path: path.clone(),
-                    stage: "Checking diff...".into(),
+                    stage: IndexingStage::CheckingDiff,
                     done: 0,
                     total: 0,
                 });
@@ -626,9 +665,9 @@ impl MagniAppView {
             } => {
                 let tip = if total > 0 {
                     let pct = ((done * 100) / total.max(1)).min(100);
-                    format!("MyMagni — Indexing {pct}% ({done}/{total})")
+                    self.locale.tray_tooltip_indexing_pct(pct, done, total)
                 } else {
-                    format!("MyMagni — {stage}")
+                    self.locale.tray_tooltip_stage(stage)
                 };
                 self.tray.set_indexing(true, tip);
                 self.indexing_progress = Some(IndexingProgressState {
@@ -651,21 +690,23 @@ impl MagniAppView {
                 let hotkey = self.tray.hotkey_label();
                 self.tray.set_indexing(
                     false,
-                    format!("MyMagni — {files_indexed} files · Ready ({hotkey})"),
+                    self.locale
+                        .tray_tooltip_indexed_ready(files_indexed, &hotkey),
                 );
                 self.toast_msg = Some(match error {
-                    Some(err) => format!("Index failed: {err}"),
+                    Some(err) => self.locale.toast_index_failed(&err),
                     None => {
                         let name = path
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string());
-                        match detail {
-                            Some(d) => format!("{name}: {d} ({elapsed_ms} ms)"),
-                            None => format!(
-                                "Indexed {name} ({files_indexed} files, {content_indexed} content docs in {elapsed_ms} ms)"
-                            ),
-                        }
+                        self.locale.toast_indexed_summary(
+                            &name,
+                            files_indexed,
+                            content_indexed,
+                            elapsed_ms,
+                            detail.as_ref(),
+                        )
                     }
                 });
                 if !self.query_text.trim().is_empty() {
@@ -675,8 +716,8 @@ impl MagniAppView {
             }
             BackendEvent::VolumeRemoved { volume_id, error } => {
                 self.toast_msg = Some(match error {
-                    Some(err) => format!("Remove failed: {err}"),
-                    None => format!("Removed indexed source ({volume_id})"),
+                    Some(err) => self.locale.toast_remove_failed(&err),
+                    None => self.locale.toast_volume_removed(&volume_id.to_string()),
                 });
                 if !self.query_text.trim().is_empty() || self.active_filter_count() > 0 {
                     self.trigger_search();
@@ -684,10 +725,7 @@ impl MagniAppView {
                 cx.notify();
             }
             BackendEvent::LiveChangesApplied { changes } => {
-                self.toast_msg = Some(format!(
-                    "Auto-updated {changes} file change{}",
-                    if changes == 1 { "" } else { "s" }
-                ));
+                self.toast_msg = Some(self.locale.toast_live_changes(changes));
                 if !self.query_text.trim().is_empty() || self.active_filter_count() > 0 {
                     self.trigger_search();
                 }
@@ -713,9 +751,10 @@ impl MagniAppView {
                 self.volumes = volumes;
                 self.active_watchers = active_watchers;
                 let hotkey = self.tray.hotkey_label();
-                self.tray.set_idle_tooltip(format!(
-                    "MyMagni — {total_files} files · Live watching ({hotkey})"
-                ));
+                self.tray.set_idle_tooltip(
+                    self.locale
+                        .tray_tooltip_live_watching(total_files, &hotkey),
+                );
 
                 if empty_index && !self.auto_bootstrap_done && self.indexing_progress.is_none() {
                     self.auto_bootstrap_done = true;
@@ -886,7 +925,7 @@ impl MagniAppView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Select folder or drive to index".into()),
+            prompt: Some(self.locale.t().folder_picker_prompt.into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1015,7 +1054,7 @@ impl MagniAppView {
         if let Some(hit) = self.hits.get(self.selected_idx) {
             let path = hit.full_path.clone();
             cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-            self.toast_msg = Some(format!("Copied: {path}"));
+            self.toast_msg = Some(self.locale.toast_copied_path(&path));
             cx.notify();
         }
     }
@@ -1063,7 +1102,7 @@ impl MagniAppView {
                     } else if hit.online {
                         open_path_default(&hit.full_path);
                     } else {
-                        self.toast_msg = Some("Drive is offline — cannot open file.".into());
+                        self.toast_msg = Some(self.locale.t().toast_offline_cannot_open.into());
                         cx.notify();
                     }
                 }
@@ -1196,7 +1235,15 @@ impl MagniAppView {
     }
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode_btn = |id: &'static str, label: &'static str, target: QueryMode, color: u32| {
+        let p = self.palette();
+        let loc = self.locale;
+        let s = loc.t();
+
+        let mode_btn = |id: &'static str,
+                        label: &'static str,
+                        target: QueryMode,
+                        color: u32,
+                        cx: &mut Context<Self>| {
             let active = self.mode == target;
             div()
                 .id(id)
@@ -1205,11 +1252,15 @@ impl MagniAppView {
                 .rounded_md()
                 .text_xs()
                 .cursor_pointer()
-                .bg(if active { rgb(color) } else { rgb(BG_INPUT) })
-                .text_color(if active {
-                    rgb(0xFFFFFF)
+                .bg(if active {
+                    rgb(color)
                 } else {
-                    rgb(TEXT_SECONDARY)
+                    rgb(p.bg_input)
+                })
+                .text_color(if active {
+                    rgb(p.text_on_accent)
+                } else {
+                    rgb(p.text_secondary)
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_mode(target, cx);
@@ -1220,28 +1271,48 @@ impl MagniAppView {
         let has_query = !self.query_text.is_empty();
         let active_filters = self.active_filter_count();
         let folder_count = self.volumes.len();
-        let idx_btn_label = match &self.indexing_progress {
-            Some(p) if p.total > 0 => {
-                let pct = ((p.done * 100) / p.total.max(1)).min(100);
-                format!("Indexing {pct}%")
+        let indexing_pct = self.indexing_progress.as_ref().and_then(|prog| {
+            if prog.total > 0 {
+                Some(((prog.done * 100) / prog.total.max(1)).min(100))
+            } else {
+                None
             }
-            Some(_) => "Syncing...".to_string(),
-            None if folder_count > 0 => format!("Folders ({folder_count})"),
-            None => "Folders".to_string(),
-        };
+        });
         let is_indexing = self.indexing_progress.is_some();
+        let idx_btn_label = loc.folders_button(indexing_pct, is_indexing, folder_count);
         let folders_open = self.open_dropdown == Some(ActiveDropdown::Folders);
+        let lang_open = self.open_dropdown == Some(ActiveDropdown::Language);
+
+        let lang_menu = lang_open.then(|| {
+            let items = Locale::ALL
+                .iter()
+                .map(|&choice| {
+                    let id = match choice {
+                        Locale::En => "opt-lang-en",
+                        Locale::ZhTw => "opt-lang-zh-tw",
+                    };
+                    self.render_menu_option(
+                        id,
+                        choice.native_name(),
+                        self.locale == choice,
+                        move |this, _, window, cx| this.set_locale(choice, window, cx),
+                        cx,
+                    )
+                })
+                .collect();
+            self.render_dropdown_menu("menu-language", 165.0, items)
+        });
 
         div()
             .flex()
             .items_center()
-            .gap_2p5()
+            .gap_2()
             .px_4()
             .py_2p5()
-            .bg(rgb(BG_PANEL))
+            .bg(rgb(p.bg_panel))
             .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            // Item 2: Brand logo (click opens About & Third-Party Notices)
+            .border_color(rgb(p.border_subtle))
+            // Brand logo (click opens About & Third-Party Notices)
             .child(
                 div()
                     .id("btn-logo-about")
@@ -1269,22 +1340,22 @@ impl MagniAppView {
                     .h(px(36.0))
                     .px_2p5()
                     .rounded_md()
-                    .bg(rgb(BG_INPUT))
+                    .bg(rgb(p.bg_input))
                     .border_1()
                     .border_color(if self.is_searching {
-                        rgb(ACCENT_AMBER)
+                        rgb(p.accent_amber)
                     } else {
-                        rgb(ACCENT_BLUE)
+                        rgb(p.accent_blue)
                     })
                     .text_sm()
-                    .text_color(rgb(TEXT_PRIMARY))
-                    // Left search icon (or searching spinner)
+                    .text_color(rgb(p.text_primary))
+                    // Left search icon
                     .child(
                         svg()
                             .path("icons/search.svg")
                             .size(px(15.0))
                             .flex_shrink_0()
-                            .text_color(rgb(TEXT_MUTED)),
+                            .text_color(rgb(p.text_muted)),
                     )
                     // Text input region
                     .child(
@@ -1302,7 +1373,7 @@ impl MagniAppView {
                             )
                             .child(SearchInputElement { view: cx.entity() }),
                     )
-                    // Item 5: Live "Searching..." animated SVG spinner inside textbox
+                    // Live "Searching..." animated SVG spinner inside textbox
                     .when(self.is_searching, |el| {
                         el.child(
                             div()
@@ -1313,12 +1384,12 @@ impl MagniAppView {
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
-                                .bg(rgb(0x2A2417))
+                                .bg(rgb(p.bg_accent_amber_tint))
                                 .child(
                                     svg()
                                         .path("icons/spinner.svg")
                                         .size(px(13.0))
-                                        .text_color(rgb(ACCENT_AMBER))
+                                        .text_color(rgb(p.accent_amber))
                                         .with_transformation(Transformation::rotate(percentage(
                                             self.spinner_phase,
                                         ))),
@@ -1326,12 +1397,12 @@ impl MagniAppView {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(ACCENT_AMBER))
-                                        .child("Searching"),
+                                        .text_color(rgb(p.accent_amber))
+                                        .child(s.searching_badge),
                                 ),
                         )
                     })
-                    // Item 3: Crisp SVG "X" clear button inside textbox
+                    // Crisp SVG "X" clear button inside textbox
                     .when(has_query, |el| {
                         el.child(
                             div()
@@ -1343,8 +1414,10 @@ impl MagniAppView {
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .text_color(rgb(TEXT_SECONDARY))
-                                .hover(|s| s.bg(rgb(0x2D3548)).text_color(rgb(TEXT_PRIMARY)))
+                                .text_color(rgb(p.text_secondary))
+                                .hover(move |st| {
+                                    st.bg(rgb(p.bg_clear_hover)).text_color(rgb(p.text_primary))
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.clear_query(window, cx);
                                 }))
@@ -1352,7 +1425,7 @@ impl MagniAppView {
                                     svg()
                                         .path("icons/close.svg")
                                         .size(px(13.0))
-                                        .text_color(rgb(TEXT_SECONDARY)),
+                                        .text_color(rgb(p.text_secondary)),
                                 ),
                         )
                     }),
@@ -1364,9 +1437,27 @@ impl MagniAppView {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(mode_btn("mode-content", "Content", QueryMode::Content, ACCENT_BLUE))
-                    .child(mode_btn("mode-regex", "Regex", QueryMode::Regex, ACCENT_VIOLET))
-                    .child(mode_btn("mode-files", "Files", QueryMode::Filename, ACCENT_EMERALD)),
+                    .child(mode_btn(
+                        "mode-content",
+                        s.mode_content,
+                        QueryMode::Content,
+                        p.accent_blue,
+                        cx,
+                    ))
+                    .child(mode_btn(
+                        "mode-regex",
+                        s.mode_regex,
+                        QueryMode::Regex,
+                        p.accent_violet,
+                        cx,
+                    ))
+                    .child(mode_btn(
+                        "mode-files",
+                        s.mode_files,
+                        QueryMode::Filename,
+                        p.accent_emerald,
+                        cx,
+                    )),
             )
             // Collapsible Filters toggle pill with active count badge
             .child(
@@ -1380,22 +1471,22 @@ impl MagniAppView {
                     .py_1()
                     .rounded_md()
                     .bg(if self.show_filters || active_filters > 0 {
-                        rgb(0x1E2A42)
+                        rgb(p.bg_accent_blue_tint)
                     } else {
-                        rgb(BG_INPUT)
+                        rgb(p.bg_input)
                     })
                     .border_1()
                     .border_color(if active_filters > 0 {
-                        rgb(ACCENT_BLUE)
+                        rgb(p.accent_blue)
                     } else {
-                        rgb(BORDER_SUBTLE)
+                        rgb(p.border_subtle)
                     })
-                    .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
+                    .hover(move |st| st.border_color(rgb(p.accent_blue)))
                     .text_xs()
                     .text_color(if active_filters > 0 {
-                        rgb(TEXT_PRIMARY)
+                        rgb(p.text_primary)
                     } else {
-                        rgb(TEXT_SECONDARY)
+                        rgb(p.text_secondary)
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_filters_bar(cx)))
@@ -1404,16 +1495,12 @@ impl MagniAppView {
                             .path("icons/filter.svg")
                             .size(px(13.0))
                             .text_color(if active_filters > 0 {
-                                rgb(ACCENT_BLUE)
+                                rgb(p.accent_blue)
                             } else {
-                                rgb(TEXT_SECONDARY)
+                                rgb(p.text_secondary)
                             }),
                     )
-                    .child(if active_filters > 0 {
-                        format!("Filters · {active_filters}")
-                    } else {
-                        "Filters".to_string()
-                    }),
+                    .child(loc.filters_badge(active_filters)),
             )
             // Indexed Folders & Drives manager button + floating popover panel
             .child(
@@ -1428,26 +1515,26 @@ impl MagniAppView {
                     .py_1()
                     .rounded_md()
                     .bg(if is_indexing {
-                        rgb(0x2D2616)
+                        rgb(p.bg_accent_amber_tint)
                     } else if folders_open {
-                        rgb(0x1E2E4A)
+                        rgb(p.bg_accent_blue_tint)
                     } else {
-                        rgb(0x1E293B)
+                        rgb(p.bg_button_elevated)
                     })
                     .border_1()
                     .border_color(if is_indexing {
-                        rgb(ACCENT_AMBER)
+                        rgb(p.accent_amber)
                     } else if folders_open {
-                        rgb(ACCENT_BLUE)
+                        rgb(p.accent_blue)
                     } else {
-                        rgb(BORDER_SUBTLE)
+                        rgb(p.border_subtle)
                     })
-                    .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
+                    .hover(move |st| st.border_color(rgb(p.accent_blue)))
                     .text_xs()
                     .text_color(if is_indexing {
-                        rgb(ACCENT_AMBER)
+                        rgb(p.accent_amber)
                     } else {
-                        rgb(TEXT_PRIMARY)
+                        rgb(p.text_primary)
                     })
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1460,7 +1547,7 @@ impl MagniAppView {
                         svg()
                             .path("icons/spinner.svg")
                             .size(px(13.0))
-                            .text_color(rgb(ACCENT_AMBER))
+                            .text_color(rgb(p.accent_amber))
                             .with_transformation(Transformation::rotate(percentage(
                                 self.spinner_phase,
                             )))
@@ -1469,7 +1556,7 @@ impl MagniAppView {
                         svg()
                             .path("icons/folder-plus.svg")
                             .size(px(14.0))
-                            .text_color(rgb(ACCENT_BLUE))
+                            .text_color(rgb(p.accent_blue))
                             .into_any_element()
                     })
                     .child(idx_btn_label)
@@ -1477,13 +1564,113 @@ impl MagniAppView {
                         svg()
                             .path("icons/chevron-down.svg")
                             .size(px(12.0))
-                            .text_color(rgb(TEXT_MUTED)),
+                            .text_color(rgb(p.text_muted)),
                     )
                     .children(if folders_open {
                         Some(self.render_folders_panel(cx))
                     } else {
                         None
                     }),
+            )
+            // Theme toggle button (Light <-> Dark)
+            .child(
+                div()
+                    .id("btn-theme-toggle")
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(p.bg_input))
+                    .border_1()
+                    .border_color(rgb(p.border_subtle))
+                    .hover(move |st| st.border_color(rgb(p.accent_blue)))
+                    .text_xs()
+                    .text_color(rgb(p.text_secondary))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_theme(cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(if self.theme.is_dark() {
+                                "icons/sun.svg"
+                            } else {
+                                "icons/moon.svg"
+                            })
+                            .size(px(14.0))
+                            .text_color(if self.theme.is_dark() {
+                                rgb(p.accent_amber)
+                            } else {
+                                rgb(p.accent_violet)
+                            }),
+                    )
+                    .child(if self.theme.is_dark() {
+                        s.theme_light
+                    } else {
+                        s.theme_dark
+                    }),
+            )
+            // Language selector dropdown
+            .child(
+                div()
+                    .id("btn-language")
+                    .relative()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if lang_open {
+                        rgb(p.bg_accent_blue_tint)
+                    } else {
+                        rgb(p.bg_input)
+                    })
+                    .border_1()
+                    .border_color(if lang_open {
+                        rgb(p.accent_blue)
+                    } else {
+                        rgb(p.border_subtle)
+                    })
+                    .hover(move |st| st.border_color(rgb(p.accent_blue)))
+                    .text_xs()
+                    .text_color(if lang_open {
+                        rgb(p.text_primary)
+                    } else {
+                        rgb(p.text_secondary)
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_dropdown(ActiveDropdown::Language, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path("icons/globe.svg")
+                            .size(px(14.0))
+                            .text_color(if lang_open {
+                                rgb(p.accent_blue)
+                            } else {
+                                rgb(p.text_secondary)
+                            }),
+                    )
+                    .child(loc.short_label())
+                    .child(
+                        svg()
+                            .path("icons/chevron-down.svg")
+                            .size(px(12.0))
+                            .text_color(rgb(p.text_muted)),
+                    )
+                    .children(lang_menu),
             )
             // About / License / Third-Party Notices button
             .child(
@@ -1497,22 +1684,22 @@ impl MagniAppView {
                     .py_1()
                     .rounded_md()
                     .bg(if self.show_about_modal {
-                        rgb(0x1E2E4A)
+                        rgb(p.bg_accent_blue_tint)
                     } else {
-                        rgb(BG_INPUT)
+                        rgb(p.bg_input)
                     })
                     .border_1()
                     .border_color(if self.show_about_modal {
-                        rgb(ACCENT_BLUE)
+                        rgb(p.accent_blue)
                     } else {
-                        rgb(BORDER_SUBTLE)
+                        rgb(p.border_subtle)
                     })
-                    .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
+                    .hover(move |st| st.border_color(rgb(p.accent_blue)))
                     .text_xs()
                     .text_color(if self.show_about_modal {
-                        rgb(TEXT_PRIMARY)
+                        rgb(p.text_primary)
                     } else {
-                        rgb(TEXT_SECONDARY)
+                        rgb(p.text_secondary)
                     })
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1526,16 +1713,19 @@ impl MagniAppView {
                             .path("icons/info.svg")
                             .size(px(14.0))
                             .text_color(if self.show_about_modal {
-                                rgb(ACCENT_BLUE)
+                                rgb(p.accent_blue)
                             } else {
-                                rgb(TEXT_SECONDARY)
+                                rgb(p.text_secondary)
                             }),
                     )
-                    .child("About"),
+                    .child(s.about),
             )
     }
 
     fn render_about_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let loc = self.locale;
+        let s = loc.t();
         let is_license = self.about_tab == AboutTab::License;
         let tpn_lines = Arc::clone(&self.tpn_lines);
         let tpn_count = tpn_lines.len();
@@ -1545,7 +1735,7 @@ impl MagniAppView {
                 .id("about-modal-backdrop")
                 .absolute()
                 .inset_0()
-                .bg(rgba(0x05070DC8))
+                .bg(rgba(p.bg_modal_backdrop))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1562,9 +1752,9 @@ impl MagniAppView {
                         .max_w(px(680.0))
                         .p_5()
                         .rounded_lg()
-                        .bg(rgb(BG_PANEL))
+                        .bg(rgb(p.bg_panel))
                         .border_1()
-                        .border_color(rgb(0x343B52))
+                        .border_color(rgb(p.border_strong))
                         .shadow_lg()
                         .flex()
                         .flex_col()
@@ -1605,7 +1795,7 @@ impl MagniAppView {
                                                         .child(
                                                             div()
                                                                 .text_base()
-                                                                .text_color(rgb(TEXT_PRIMARY))
+                                                                .text_color(rgb(p.text_primary))
                                                                 .child("MyMagni"),
                                                         )
                                                         .child(
@@ -1613,21 +1803,21 @@ impl MagniAppView {
                                                                 .px_2()
                                                                 .py_0p5()
                                                                 .rounded_full()
-                                                                .bg(rgb(0x1B263B))
+                                                                .bg(rgb(p.bg_accent_blue_tint))
                                                                 .border_1()
-                                                                .border_color(rgb(0x2F4670))
+                                                                .border_color(rgb(
+                                                                    p.border_accent_blue_tint,
+                                                                ))
                                                                 .text_xs()
-                                                                .text_color(rgb(ACCENT_BLUE))
+                                                                .text_color(rgb(p.accent_blue))
                                                                 .child(format!("v{APP_VERSION}")),
                                                         ),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_xs()
-                                                        .text_color(rgb(TEXT_SECONDARY))
-                                                        .child(format!(
-                                                            "Author: {APP_AUTHOR} · License: MIT · Pure Rust + GPUI"
-                                                        )),
+                                                        .text_color(rgb(p.text_secondary))
+                                                        .child(loc.about_subtitle(APP_AUTHOR)),
                                                 ),
                                         ),
                                 )
@@ -1640,7 +1830,7 @@ impl MagniAppView {
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0x252D40)))
+                                        .hover(move |st| st.bg(rgb(p.bg_dropdown_hover)))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.close_about_modal(cx);
                                         }))
@@ -1648,7 +1838,7 @@ impl MagniAppView {
                                             svg()
                                                 .path("icons/close.svg")
                                                 .size(px(14.0))
-                                                .text_color(rgb(TEXT_SECONDARY)),
+                                                .text_color(rgb(p.text_secondary)),
                                         ),
                                 ),
                         )
@@ -1667,26 +1857,26 @@ impl MagniAppView {
                                         .text_xs()
                                         .cursor_pointer()
                                         .bg(if is_license {
-                                            rgb(ACCENT_BLUE)
+                                            rgb(p.accent_blue)
                                         } else {
-                                            rgb(BG_INPUT)
+                                            rgb(p.bg_input)
                                         })
                                         .border_1()
                                         .border_color(if is_license {
-                                            rgb(ACCENT_BLUE)
+                                            rgb(p.accent_blue)
                                         } else {
-                                            rgb(BORDER_SUBTLE)
+                                            rgb(p.border_subtle)
                                         })
                                         .text_color(if is_license {
-                                            rgb(0xFFFFFF)
+                                            rgb(p.text_on_accent)
                                         } else {
-                                            rgb(TEXT_SECONDARY)
+                                            rgb(p.text_secondary)
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.about_tab = AboutTab::License;
                                             cx.notify();
                                         }))
-                                        .child("License"),
+                                        .child(s.tab_license),
                                 )
                                 .child(
                                     div()
@@ -1697,26 +1887,26 @@ impl MagniAppView {
                                         .text_xs()
                                         .cursor_pointer()
                                         .bg(if !is_license {
-                                            rgb(ACCENT_BLUE)
+                                            rgb(p.accent_blue)
                                         } else {
-                                            rgb(BG_INPUT)
+                                            rgb(p.bg_input)
                                         })
                                         .border_1()
                                         .border_color(if !is_license {
-                                            rgb(ACCENT_BLUE)
+                                            rgb(p.accent_blue)
                                         } else {
-                                            rgb(BORDER_SUBTLE)
+                                            rgb(p.border_subtle)
                                         })
                                         .text_color(if !is_license {
-                                            rgb(0xFFFFFF)
+                                            rgb(p.text_on_accent)
                                         } else {
-                                            rgb(TEXT_SECONDARY)
+                                            rgb(p.text_secondary)
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.about_tab = AboutTab::ThirdPartyNotices;
                                             cx.notify();
                                         }))
-                                        .child("Third-Party Notices"),
+                                        .child(s.tab_tpn),
                                 ),
                         )
                         // Scrollable content body
@@ -1725,9 +1915,9 @@ impl MagniAppView {
                                 .w_full()
                                 .h(px(330.0))
                                 .rounded_md()
-                                .bg(rgb(BG_SNIPPET))
+                                .bg(rgb(p.bg_snippet))
                                 .border_1()
-                                .border_color(rgb(BORDER_SUBTLE))
+                                .border_color(rgb(p.border_subtle))
                                 .p_3()
                                 .overflow_hidden()
                                 .child(if is_license {
@@ -1737,7 +1927,7 @@ impl MagniAppView {
                                         .overflow_y_scroll()
                                         .text_xs()
                                         .line_height(px(18.0))
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(p.text_primary))
                                         .child(LICENSE_TEXT)
                                         .into_any_element()
                                 } else {
@@ -1755,15 +1945,15 @@ impl MagniAppView {
                                                         || line.starts_with("2. ")
                                                         || line.starts_with("MyMagni")
                                                     {
-                                                        rgb(ACCENT_BLUE)
+                                                        rgb(p.accent_blue)
                                                     } else if line.starts_with("- ") {
-                                                        rgb(TEXT_PRIMARY)
+                                                        rgb(p.text_primary)
                                                     } else if line.starts_with("---")
                                                         || line.starts_with("===")
                                                     {
-                                                        rgb(0x3B455E)
+                                                        rgb(p.text_tpn_divider)
                                                     } else {
-                                                        rgb(TEXT_SECONDARY)
+                                                        rgb(p.text_secondary)
                                                     };
                                                     div()
                                                         .w(px(572.0))
@@ -1795,12 +1985,12 @@ impl MagniAppView {
                                         .px_3()
                                         .py_1()
                                         .rounded_md()
-                                        .bg(rgb(BG_INPUT))
+                                        .bg(rgb(p.bg_input))
                                         .border_1()
-                                        .border_color(rgb(BORDER_SUBTLE))
-                                        .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
+                                        .border_color(rgb(p.border_subtle))
+                                        .hover(move |st| st.border_color(rgb(p.accent_blue)))
                                         .text_xs()
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(p.text_primary))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if is_license {
@@ -1808,22 +1998,20 @@ impl MagniAppView {
                                                     LICENSE_TEXT.to_string(),
                                                 ));
                                                 this.toast_msg =
-                                                    Some("Copied MIT License to clipboard".into());
+                                                    Some(this.locale.t().toast_copied_license.into());
                                             } else {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     THIRD_PARTY_NOTICES_TEXT.to_string(),
                                                 ));
-                                                this.toast_msg = Some(
-                                                    "Copied Third-Party Notices to clipboard"
-                                                        .into(),
-                                                );
+                                                this.toast_msg =
+                                                    Some(this.locale.t().toast_copied_tpn.into());
                                             }
                                             cx.notify();
                                         }))
                                         .child(if is_license {
-                                            "Copy License"
+                                            s.copy_license
                                         } else {
-                                            "Copy Third-Party Notices"
+                                            s.copy_tpn
                                         }),
                                 )
                                 .child(
@@ -1832,14 +2020,14 @@ impl MagniAppView {
                                         .px_3p5()
                                         .py_1()
                                         .rounded_md()
-                                        .bg(rgb(ACCENT_BLUE))
+                                        .bg(rgb(p.accent_blue))
                                         .text_xs()
-                                        .text_color(rgb(0xFFFFFF))
+                                        .text_color(rgb(p.text_on_accent))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.close_about_modal(cx);
                                         }))
-                                        .child("Close"),
+                                        .child(s.close),
                                 ),
                         ),
                 ),
@@ -1852,6 +2040,7 @@ impl MagniAppView {
         width: f32,
         items: Vec<gpui::AnyElement>,
     ) -> impl IntoElement {
+        let p = self.palette();
         deferred(
             anchored()
                 .snap_to_window_with_margin(px(8.0))
@@ -1862,9 +2051,9 @@ impl MagniAppView {
                         .w(px(width))
                         .py_1()
                         .rounded_md()
-                        .bg(rgb(0x181D29))
+                        .bg(rgb(p.bg_dropdown))
                         .border_1()
-                        .border_color(rgb(0x323B52))
+                        .border_color(rgb(p.border_strong))
                         .shadow_lg()
                         .flex()
                         .flex_col()
@@ -1878,12 +2067,14 @@ impl MagniAppView {
     }
 
     fn render_menu_option(
+        &self,
         id: &'static str,
         label: impl Into<SharedString>,
         selected: bool,
         on_pick: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let p = self.palette();
         let label = label.into();
         div()
             .id(id)
@@ -1898,16 +2089,16 @@ impl MagniAppView {
             .text_xs()
             .cursor_pointer()
             .bg(if selected {
-                rgb(0x1E2E4A)
+                rgb(p.bg_accent_blue_tint)
             } else {
-                rgb(0x181D29)
+                rgb(p.bg_dropdown)
             })
             .text_color(if selected {
-                rgb(TEXT_PRIMARY)
+                rgb(p.text_primary)
             } else {
-                rgb(TEXT_SECONDARY)
+                rgb(p.text_secondary)
             })
-            .hover(|s| s.bg(rgb(0x252E42)).text_color(rgb(TEXT_PRIMARY)))
+            .hover(move |st| st.bg(rgb(p.bg_dropdown_hover)).text_color(rgb(p.text_primary)))
             .on_click(cx.listener(on_pick))
             .child(label)
             .when(selected, |el| {
@@ -1916,7 +2107,7 @@ impl MagniAppView {
                         .path("icons/check.svg")
                         .size(px(12.0))
                         .flex_shrink_0()
-                        .text_color(rgb(ACCENT_BLUE)),
+                        .text_color(rgb(p.accent_blue)),
                 )
             })
             .into_any_element()
@@ -1931,6 +2122,7 @@ impl MagniAppView {
         accent: u32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette();
         let is_open = self.open_dropdown == Some(which);
         div()
             .id(id)
@@ -1942,22 +2134,22 @@ impl MagniAppView {
             .py_1()
             .rounded_sm()
             .bg(if is_open || active {
-                rgb(0x1E2A42)
+                rgb(p.bg_accent_blue_tint)
             } else {
-                rgb(BG_INPUT)
+                rgb(p.bg_control)
             })
             .border_1()
             .border_color(if is_open || active {
                 rgb(accent)
             } else {
-                rgb(BORDER_SUBTLE)
+                rgb(p.border_subtle)
             })
-            .hover(|s| s.border_color(rgb(accent)))
+            .hover(move |st| st.border_color(rgb(accent)))
             .text_xs()
             .text_color(if is_open || active {
-                rgb(TEXT_PRIMARY)
+                rgb(p.text_primary)
             } else {
-                rgb(TEXT_SECONDARY)
+                rgb(p.text_secondary)
             })
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1975,7 +2167,7 @@ impl MagniAppView {
                     .text_color(if is_open || active {
                         rgb(accent)
                     } else {
-                        rgb(TEXT_MUTED)
+                        rgb(p.text_muted)
                     }),
             )
     }
@@ -1985,12 +2177,12 @@ impl MagniAppView {
             return None;
         }
 
+        let p = self.palette();
+        let loc = self.locale;
+        let s = loc.t();
+
         let type_active = self.folders_only || self.file_category != FileCategory::All;
-        let type_label = if self.folders_only {
-            "Type: Folders".to_string()
-        } else {
-            format!("Type: {}", self.file_category.label())
-        };
+        let type_label = loc.type_trigger(self.folders_only, self.file_category);
         let date_active = self.date_preset != DatePreset::Any;
         let size_active = self.size_preset != SizePreset::Any;
         let sort_active = self.sort_order != SortOrder::Relevance;
@@ -1999,58 +2191,58 @@ impl MagniAppView {
         // Build dropdown menus only when open
         let type_menu = (self.open_dropdown == Some(ActiveDropdown::Type)).then(|| {
             let items = vec![
-                Self::render_menu_option(
+                self.render_menu_option(
                     "opt-type-all",
-                    "All Files & Folders",
+                    s.type_menu_all,
                     !self.folders_only && self.file_category == FileCategory::All,
                     |this, _, _, cx| this.set_category(FileCategory::All, cx),
                     cx,
                 ),
-                Self::render_menu_option(
+                self.render_menu_option(
                     "opt-type-code",
-                    "Code (.rs, .ts, .py, .go...)",
+                    s.type_menu_code,
                     !self.folders_only && self.file_category == FileCategory::Code,
                     |this, _, _, cx| this.set_category(FileCategory::Code, cx),
                     cx,
                 ),
-                Self::render_menu_option(
+                self.render_menu_option(
                     "opt-type-docs",
-                    "Documents (.pdf, .docx, .xlsx, .md)",
+                    s.type_menu_docs,
                     !self.folders_only && self.file_category == FileCategory::Documents,
                     |this, _, _, cx| this.set_category(FileCategory::Documents, cx),
                     cx,
                 ),
-                Self::render_menu_option(
+                self.render_menu_option(
                     "opt-type-cfg",
-                    "Config (.json, .toml, .yaml, .xml)",
+                    s.type_menu_config,
                     !self.folders_only && self.file_category == FileCategory::Config,
                     |this, _, _, cx| this.set_category(FileCategory::Config, cx),
                     cx,
                 ),
-                Self::render_menu_option(
+                self.render_menu_option(
                     "opt-type-img",
-                    "Images (.png, .jpg, .svg, .webp)",
+                    s.type_menu_images,
                     !self.folders_only && self.file_category == FileCategory::Images,
                     |this, _, _, cx| this.set_category(FileCategory::Images, cx),
                     cx,
                 ),
-                Self::render_menu_option(
+                self.render_menu_option(
                     "opt-type-media",
-                    "Media (.mp4, .mp3, .wav, .mkv)",
+                    s.type_menu_media,
                     !self.folders_only && self.file_category == FileCategory::Media,
                     |this, _, _, cx| this.set_category(FileCategory::Media, cx),
                     cx,
                 ),
-                Self::render_menu_option(
+                self.render_menu_option(
                     "opt-type-arch",
-                    "Archives (.zip, .7z, .tar, .gz)",
+                    s.type_menu_archives,
                     !self.folders_only && self.file_category == FileCategory::Archives,
                     |this, _, _, cx| this.set_category(FileCategory::Archives, cx),
                     cx,
                 ),
-                Self::render_menu_option(
+                self.render_menu_option(
                     "opt-type-folders",
-                    "Folders Only",
+                    s.type_menu_folders,
                     self.folders_only,
                     |this, _, _, cx| this.set_folders_only(cx),
                     cx,
@@ -2072,9 +2264,9 @@ impl MagniAppView {
                 .into_iter()
                 .zip(ids)
                 .map(|(preset, id)| {
-                    Self::render_menu_option(
+                    self.render_menu_option(
                         id,
-                        preset.menu_label(),
+                        preset.menu_label(loc),
                         self.date_preset == preset,
                         move |this, _, _, cx| this.set_date_preset(preset, cx),
                         cx,
@@ -2097,9 +2289,9 @@ impl MagniAppView {
                 .into_iter()
                 .zip(ids)
                 .map(|(preset, id)| {
-                    Self::render_menu_option(
+                    self.render_menu_option(
                         id,
-                        preset.menu_label(),
+                        preset.menu_label(loc),
                         self.size_preset == preset,
                         move |this, _, _, cx| this.set_size_preset(preset, cx),
                         cx,
@@ -2111,19 +2303,19 @@ impl MagniAppView {
 
         let sort_menu = (self.open_dropdown == Some(ActiveDropdown::Sort)).then(|| {
             let options = [
-                ("opt-sort-rel", SortOrder::Relevance, "Relevance"),
-                ("opt-sort-new", SortOrder::Newest, "Newest Modified"),
-                ("opt-sort-old", SortOrder::Oldest, "Oldest Modified"),
-                ("opt-sort-big", SortOrder::Largest, "Largest Size"),
-                ("opt-sort-small", SortOrder::Smallest, "Smallest Size"),
-                ("opt-sort-name", SortOrder::NameAsc, "Name (A–Z)"),
+                ("opt-sort-rel", SortOrder::Relevance),
+                ("opt-sort-new", SortOrder::Newest),
+                ("opt-sort-old", SortOrder::Oldest),
+                ("opt-sort-big", SortOrder::Largest),
+                ("opt-sort-small", SortOrder::Smallest),
+                ("opt-sort-name", SortOrder::NameAsc),
             ];
             let items = options
                 .into_iter()
-                .map(|(id, order, label)| {
-                    Self::render_menu_option(
+                .map(|(id, order)| {
+                    self.render_menu_option(
                         id,
-                        label,
+                        loc.sort_menu_label(order),
                         self.sort_order == order,
                         move |this, _, _, cx| this.set_sort_order(order, cx),
                         cx,
@@ -2138,9 +2330,9 @@ impl MagniAppView {
                 .w_full()
                 .px_4()
                 .py_1p5()
-                .bg(rgb(0x12161F))
+                .bg(rgb(p.bg_filter_bar))
                 .border_b_1()
-                .border_color(rgb(BORDER_SUBTLE))
+                .border_color(rgb(p.border_subtle))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2157,7 +2349,7 @@ impl MagniAppView {
                                 ActiveDropdown::Type,
                                 type_label,
                                 type_active,
-                                ACCENT_BLUE,
+                                p.accent_blue,
                                 cx,
                             )
                             .children(type_menu),
@@ -2166,9 +2358,9 @@ impl MagniAppView {
                             self.render_dropdown_trigger(
                                 "dd-date",
                                 ActiveDropdown::Date,
-                                self.date_preset.trigger_label().to_string(),
+                                self.date_preset.trigger_label(loc).to_string(),
                                 date_active,
-                                ACCENT_BLUE,
+                                p.accent_blue,
                                 cx,
                             )
                             .children(date_menu),
@@ -2177,9 +2369,9 @@ impl MagniAppView {
                             self.render_dropdown_trigger(
                                 "dd-size",
                                 ActiveDropdown::Size,
-                                self.size_preset.trigger_label().to_string(),
+                                self.size_preset.trigger_label(loc).to_string(),
                                 size_active,
-                                ACCENT_BLUE,
+                                p.accent_blue,
                                 cx,
                             )
                             .children(size_menu),
@@ -2188,9 +2380,9 @@ impl MagniAppView {
                             self.render_dropdown_trigger(
                                 "dd-sort",
                                 ActiveDropdown::Sort,
-                                format!("Sort: {}", self.sort_order.label()),
+                                loc.sort_trigger(self.sort_order),
                                 sort_active,
-                                ACCENT_VIOLET,
+                                p.accent_violet,
                                 cx,
                             )
                             .children(sort_menu),
@@ -2209,28 +2401,28 @@ impl MagniAppView {
                                 .py_1()
                                 .rounded_sm()
                                 .bg(if self.case_sensitive {
-                                    rgb(0x1E2E4A)
+                                    rgb(p.bg_accent_blue_tint)
                                 } else {
-                                    rgb(BG_INPUT)
+                                    rgb(p.bg_control)
                                 })
                                 .border_1()
                                 .border_color(if self.case_sensitive {
-                                    rgb(ACCENT_BLUE)
+                                    rgb(p.accent_blue)
                                 } else {
-                                    rgb(BORDER_SUBTLE)
+                                    rgb(p.border_subtle)
                                 })
-                                .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
+                                .hover(move |st| st.border_color(rgb(p.accent_blue)))
                                 .text_xs()
                                 .text_color(if self.case_sensitive {
-                                    rgb(TEXT_PRIMARY)
+                                    rgb(p.text_primary)
                                 } else {
-                                    rgb(TEXT_SECONDARY)
+                                    rgb(p.text_secondary)
                                 })
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_case_sensitive(cx)
                                 }))
-                                .child("Match Case (Aa)"),
+                                .child(s.match_case),
                         )
                         .child(
                             div()
@@ -2239,31 +2431,31 @@ impl MagniAppView {
                                 .py_1()
                                 .rounded_sm()
                                 .bg(if self.online_only {
-                                    rgb(0x1E3A2F)
+                                    rgb(p.bg_accent_emerald_tint)
                                 } else {
-                                    rgb(BG_INPUT)
+                                    rgb(p.bg_control)
                                 })
                                 .border_1()
                                 .border_color(if self.online_only {
-                                    rgb(ACCENT_EMERALD)
+                                    rgb(p.accent_emerald)
                                 } else {
-                                    rgb(BORDER_SUBTLE)
+                                    rgb(p.border_subtle)
                                 })
-                                .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
+                                .hover(move |st| st.border_color(rgb(p.accent_blue)))
                                 .text_xs()
                                 .text_color(if self.online_only {
-                                    rgb(ACCENT_EMERALD)
+                                    rgb(p.accent_emerald)
                                 } else {
-                                    rgb(TEXT_SECONDARY)
+                                    rgb(p.text_secondary)
                                 })
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_online_only(cx)
                                 }))
                                 .child(if self.online_only {
-                                    "Offline Drives: Off"
+                                    s.offline_drives_off
                                 } else {
-                                    "Offline Drives: On"
+                                    s.offline_drives_on
                                 }),
                         )
                         .when(has_any, |el| {
@@ -2273,16 +2465,16 @@ impl MagniAppView {
                                     .px_2p5()
                                     .py_1()
                                     .rounded_sm()
-                                    .bg(rgb(0x3B1D26))
+                                    .bg(rgb(p.bg_danger_tint))
                                     .border_1()
-                                    .border_color(rgb(0xEF4444))
+                                    .border_color(rgb(p.border_danger_hover))
                                     .text_xs()
-                                    .text_color(rgb(0xFCA5A5))
+                                    .text_color(rgb(p.text_danger))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.reset_filters(cx)
                                     }))
-                                    .child("Reset"),
+                                    .child(s.reset),
                             )
                         }),
                 ),
@@ -2291,6 +2483,9 @@ impl MagniAppView {
 
     /// Floating manager listing all indexed folders/drives, live-watch state, re-index, remove, and add.
     fn render_folders_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let loc = self.locale;
+        let s = loc.t();
         let is_indexing = self.indexing_progress.is_some();
         let watchers_active = self.active_watchers;
 
@@ -2301,8 +2496,8 @@ impl MagniAppView {
                     .px_3()
                     .py_4()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("No folders or drives indexed yet. Click \"+ Add Folder\" to begin.")
+                    .text_color(rgb(p.text_muted))
+                    .child(s.folders_empty)
                     .into_any_element(),
             );
         } else {
@@ -2312,14 +2507,8 @@ impl MagniAppView {
                 let online = vol.online;
                 let path_str = vol.last_mount_point.display().to_string();
                 let synced_str = format_datetime_short(vol.last_indexed_ms);
-                let stats_line = if synced_str.is_empty() {
-                    format!("{} files · {}", vol.indexed_files, vol.filesystem)
-                } else {
-                    format!(
-                        "{} files · {} · Synced {}",
-                        vol.indexed_files, vol.filesystem, synced_str
-                    )
-                };
+                let fs_str = vol.filesystem.to_string();
+                let stats_line = loc.volume_stats(vol.indexed_files, &fs_str, &synced_str);
 
                 rows.push(
                     div()
@@ -2327,7 +2516,7 @@ impl MagniAppView {
                         .px_3()
                         .py_2()
                         .border_b_1()
-                        .border_color(rgb(0x22293A))
+                        .border_color(rgb(p.border_row_divider))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -2350,15 +2539,15 @@ impl MagniAppView {
                                                 .flex_shrink_0()
                                                 .rounded_full()
                                                 .bg(if online {
-                                                    rgb(ACCENT_EMERALD)
+                                                    rgb(p.accent_emerald)
                                                 } else {
-                                                    rgb(ACCENT_AMBER)
+                                                    rgb(p.accent_amber)
                                                 }),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .text_color(rgb(p.text_primary))
                                                 .truncate()
                                                 .child(vol.display_name()),
                                         )
@@ -2369,35 +2558,35 @@ impl MagniAppView {
                                                 .py_0p5()
                                                 .rounded_sm()
                                                 .bg(if online {
-                                                    rgb(0x163329)
+                                                    rgb(p.bg_accent_emerald_tint)
                                                 } else {
-                                                    rgb(0x3B2F14)
+                                                    rgb(p.bg_accent_amber_tint)
                                                 })
                                                 .text_xs()
                                                 .line_height(px(12.0))
                                                 .text_color(if online {
-                                                    rgb(ACCENT_EMERALD)
+                                                    rgb(p.accent_emerald)
                                                 } else {
-                                                    rgb(ACCENT_AMBER)
+                                                    rgb(p.accent_amber)
                                                 })
                                                 .child(if online {
-                                                    "Auto-Watch"
+                                                    s.badge_auto_watch
                                                 } else {
-                                                    "Offline"
+                                                    s.badge_offline
                                                 }),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .text_color(rgb(p.text_secondary))
                                         .truncate()
                                         .child(path_str),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(p.text_muted))
                                         .child(stats_line),
                                 ),
                         )
@@ -2414,15 +2603,15 @@ impl MagniAppView {
                                             .px_2()
                                             .py_1()
                                             .rounded_sm()
-                                            .bg(rgb(BG_INPUT))
+                                            .bg(rgb(p.bg_input))
                                             .border_1()
-                                            .border_color(rgb(BORDER_SUBTLE))
-                                            .hover(|s| {
-                                                s.border_color(rgb(ACCENT_BLUE))
-                                                    .text_color(rgb(TEXT_PRIMARY))
+                                            .border_color(rgb(p.border_subtle))
+                                            .hover(move |st| {
+                                                st.border_color(rgb(p.accent_blue))
+                                                    .text_color(rgb(p.text_primary))
                                             })
                                             .text_xs()
-                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .text_color(rgb(p.text_secondary))
                                             .whitespace_nowrap()
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2430,7 +2619,7 @@ impl MagniAppView {
                                                 this.backend.index_path(mp.clone());
                                                 cx.notify();
                                             }))
-                                            .child("Re-index"),
+                                            .child(s.btn_reindex),
                                     )
                                 })
                                 .child(
@@ -2439,19 +2628,19 @@ impl MagniAppView {
                                         .px_2()
                                         .py_1()
                                         .rounded_sm()
-                                        .bg(rgb(0x2C1820))
+                                        .bg(rgb(p.bg_danger_tint))
                                         .border_1()
-                                        .border_color(rgb(0x7F1D1D))
-                                        .hover(|s| s.border_color(rgb(0xEF4444)))
+                                        .border_color(rgb(p.border_danger))
+                                        .hover(move |st| st.border_color(rgb(p.border_danger_hover)))
                                         .text_xs()
-                                        .text_color(rgb(0xFCA5A5))
+                                        .text_color(rgb(p.text_danger))
                                         .whitespace_nowrap()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.backend.remove_volume(vid_remove.clone());
                                             cx.notify();
                                         }))
-                                        .child("Remove"),
+                                        .child(s.btn_remove),
                                 ),
                         )
                         .into_any_element(),
@@ -2468,9 +2657,9 @@ impl MagniAppView {
                         .id("folders-manager-panel")
                         .w(px(560.0))
                         .rounded_md()
-                        .bg(rgb(0x181D29))
+                        .bg(rgb(p.bg_dropdown))
                         .border_1()
-                        .border_color(rgb(0x323B52))
+                        .border_color(rgb(p.border_strong))
                         .shadow_lg()
                         .flex()
                         .flex_col()
@@ -2483,9 +2672,9 @@ impl MagniAppView {
                             div()
                                 .px_3()
                                 .py_2p5()
-                                .bg(rgb(0x131822))
+                                .bg(rgb(p.bg_dropdown_header))
                                 .border_b_1()
-                                .border_color(rgb(BORDER_SUBTLE))
+                                .border_color(rgb(p.border_subtle))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -2500,18 +2689,16 @@ impl MagniAppView {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .text_color(rgb(p.text_primary))
                                                 .truncate()
-                                                .child("Indexed Folders & Drives"),
+                                                .child(s.folders_title),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(TEXT_MUTED))
+                                                .text_color(rgb(p.text_muted))
                                                 .truncate()
-                                                .child(format!(
-                                                    "Watching {watchers_active} active source(s) · live diff enabled"
-                                                )),
+                                                .child(loc.watching_subtitle(watchers_active)),
                                         ),
                                 )
                                 .child(
@@ -2527,12 +2714,12 @@ impl MagniAppView {
                                                 .px_2p5()
                                                 .py_1()
                                                 .rounded_sm()
-                                                .bg(rgb(BG_INPUT))
+                                                .bg(rgb(p.bg_input))
                                                 .border_1()
-                                                .border_color(rgb(BORDER_SUBTLE))
-                                                .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
+                                                .border_color(rgb(p.border_subtle))
+                                                .hover(move |st| st.border_color(rgb(p.accent_blue)))
                                                 .text_xs()
-                                                .text_color(rgb(TEXT_SECONDARY))
+                                                .text_color(rgb(p.text_secondary))
                                                 .whitespace_nowrap()
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2541,9 +2728,9 @@ impl MagniAppView {
                                                     cx.notify();
                                                 }))
                                                 .child(if is_indexing {
-                                                    "Syncing..."
+                                                    s.syncing
                                                 } else {
-                                                    "Sync All"
+                                                    s.sync_all
                                                 }),
                                         )
                                         .child(
@@ -2553,16 +2740,16 @@ impl MagniAppView {
                                                 .px_2p5()
                                                 .py_1()
                                                 .rounded_sm()
-                                                .bg(rgb(ACCENT_BLUE))
+                                                .bg(rgb(p.accent_blue))
                                                 .text_xs()
-                                                .text_color(rgb(0xFFFFFF))
+                                                .text_color(rgb(p.text_on_accent))
                                                 .whitespace_nowrap()
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.open_dropdown = None;
                                                     this.prompt_index_folder(cx);
                                                 }))
-                                                .child("+ Add Folder"),
+                                                .child(s.add_folder),
                                         ),
                                 ),
                         )
@@ -2583,26 +2770,24 @@ impl MagniAppView {
 
     /// Preview display dropdown for surrounding context lines (belongs to Preview display, not Filters).
     fn render_context_display_dropdown(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = match self.context_lines {
-            0 => "Display: Match only".to_string(),
-            1 => "Display: ±1 line".to_string(),
-            n => format!("Display: ±{n} lines"),
-        };
+        let p = self.palette();
+        let loc = self.locale;
+        let label = loc.context_trigger(self.context_lines);
 
         let menu = (self.open_dropdown == Some(ActiveDropdown::Context)).then(|| {
             let options = [
-                ("opt-ctx-0", 0usize, "Match line only (±0)"),
-                ("opt-ctx-1", 1usize, "±1 surrounding line"),
-                ("opt-ctx-2", 2usize, "±2 surrounding lines"),
-                ("opt-ctx-4", 4usize, "±4 surrounding lines"),
-                ("opt-ctx-8", 8usize, "±8 surrounding lines"),
+                ("opt-ctx-0", 0usize),
+                ("opt-ctx-1", 1usize),
+                ("opt-ctx-2", 2usize),
+                ("opt-ctx-4", 4usize),
+                ("opt-ctx-8", 8usize),
             ];
             let items = options
                 .into_iter()
-                .map(|(id, n, text)| {
-                    Self::render_menu_option(
+                .map(|(id, n)| {
+                    self.render_menu_option(
                         id,
-                        text,
+                        loc.context_option(n),
                         self.context_lines == n,
                         move |this, _, _, cx| this.set_context_lines(n, cx),
                         cx,
@@ -2617,20 +2802,24 @@ impl MagniAppView {
             ActiveDropdown::Context,
             label,
             false,
-            ACCENT_BLUE,
+            p.accent_blue,
             cx,
         )
         .children(menu)
     }
 
-    /// Item 7: Live progress bar banner rendered directly under the top bar while indexing a folder/drive.
+    /// Live progress bar banner rendered directly under the top bar while indexing a folder/drive.
     fn render_indexing_progress_bar(&self) -> Option<impl IntoElement> {
         let prog = self.indexing_progress.as_ref()?;
+        let p = self.palette();
+        let loc = self.locale;
+        let s = loc.t();
         let folder_name = prog
             .path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| prog.path.display().to_string());
+        let stage_text = loc.indexing_stage(prog.stage);
 
         let (pct_frac, detail) = if prog.total > 0 {
             let frac = (prog.done as f32 / prog.total as f32).clamp(0.02, 1.0);
@@ -2639,13 +2828,13 @@ impl MagniAppView {
                 frac,
                 format!(
                     "{} — {} ({} / {} · {}%)",
-                    folder_name, prog.stage, prog.done, prog.total, pct
+                    folder_name, stage_text, prog.done, prog.total, pct
                 ),
             )
         } else {
             // Smooth indeterminate pulse width while initial directory scan runs
             let pulse = 0.25 + 0.35 * ((self.spinner_phase * std::f32::consts::TAU).sin() * 0.5 + 0.5);
-            (pulse, format!("{} — {}", folder_name, prog.stage))
+            (pulse, format!("{} — {}", folder_name, stage_text))
         };
 
         Some(
@@ -2653,9 +2842,9 @@ impl MagniAppView {
                 .w_full()
                 .px_4()
                 .py_1p5()
-                .bg(rgb(0x131926))
+                .bg(rgb(p.bg_progress_bar))
                 .border_b_1()
-                .border_color(rgb(BORDER_SUBTLE))
+                .border_color(rgb(p.border_subtle))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -2670,12 +2859,12 @@ impl MagniAppView {
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(p.text_primary))
                                 .child(
                                     svg()
                                         .path("icons/spinner.svg")
                                         .size(px(12.0))
-                                        .text_color(rgb(ACCENT_BLUE))
+                                        .text_color(rgb(p.accent_blue))
                                         .with_transformation(Transformation::rotate(percentage(
                                             self.spinner_phase,
                                         ))),
@@ -2684,8 +2873,8 @@ impl MagniAppView {
                         )
                         .child(
                             div()
-                                .text_color(rgb(TEXT_MUTED))
-                                .child("You can keep searching while indexing runs"),
+                                .text_color(rgb(p.text_muted))
+                                .child(s.indexing_keep_searching),
                         ),
                 )
                 .child(
@@ -2693,20 +2882,23 @@ impl MagniAppView {
                         .w_full()
                         .h(px(4.0))
                         .rounded_full()
-                        .bg(rgb(0x232B3E))
+                        .bg(rgb(p.bg_progress_track))
                         .overflow_hidden()
                         .child(
                             div()
                                 .h_full()
                                 .w(relative(pct_frac))
                                 .rounded_full()
-                                .bg(rgb(ACCENT_BLUE)),
+                                .bg(rgb(p.accent_blue)),
                         ),
                 ),
         )
     }
 
     fn render_results_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let loc = self.locale;
+        let s = loc.t();
         let count = self.hits.len();
         let total_indexed = self.status.as_ref().map(|s| s.total_files).unwrap_or(0);
 
@@ -2716,7 +2908,7 @@ impl MagniAppView {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG_WINDOW))
+            .bg(rgb(p.bg_window))
             .overflow_hidden()
             .child(if count == 0 {
                 div()
@@ -2727,42 +2919,38 @@ impl MagniAppView {
                     .justify_center()
                     .gap_2p5()
                     .px_6()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(p.text_muted))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
                             .text_sm()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(p.text_secondary))
                             .when(self.is_searching, |el| {
                                 el.child(
                                     svg()
                                         .path("icons/spinner.svg")
                                         .size(px(15.0))
-                                        .text_color(rgb(ACCENT_AMBER))
+                                        .text_color(rgb(p.accent_amber))
                                         .with_transformation(Transformation::rotate(percentage(
                                             self.spinner_phase,
                                         ))),
                                 )
                             })
                             .child(if self.is_searching {
-                                "Searching indexed files...".to_string()
-                            } else if let Some(ref p) = self.indexing_progress {
-                                format!("Indexing {}...", p.path.display())
+                                s.searching_files.to_string()
+                            } else if let Some(ref prog) = self.indexing_progress {
+                                loc.indexing_path(&prog.path.display().to_string())
                             } else if total_indexed == 0 {
-                                "No folders indexed yet".to_string()
+                                s.no_folders_indexed.to_string()
                             } else if self.query_text.trim().is_empty() {
-                                format!(
-                                    "Ready — {total_indexed} files indexed. Start typing to search."
-                                )
+                                loc.ready_files_hint(total_indexed)
                             } else {
-                                "No matches found".to_string()
+                                s.no_matches_found.to_string()
                             }),
                     )
-                    .child(div().text_xs().child(
-                        "Syntax: ext:pdf,rs  kind:docs  date:2026-01-01..2026-12-31  size:1mb..50mb  sort:newest  -exclude",
-                    ))
+                    .child(div().text_xs().child(s.syntax_hint))
                     .when(total_indexed == 0 && self.indexing_progress.is_none(), |el| {
                         el.child(
                             div()
@@ -2771,23 +2959,26 @@ impl MagniAppView {
                                 .px_3()
                                 .py_1p5()
                                 .rounded_md()
-                                .bg(rgb(ACCENT_BLUE))
+                                .bg(rgb(p.accent_blue))
                                 .text_xs()
-                                .text_color(rgb(0xFFFFFF))
+                                .text_color(rgb(p.text_on_accent))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.prompt_index_folder(cx);
                                 }))
-                                .child("Choose Folder or Drive to Index"),
+                                .child(s.choose_folder_cta),
                         )
                     })
                     .into_any_element()
             } else {
-                // Item 8: Spacious 84px rows with explicit line heights & clean vertical rhythm — zero clipping!
+                // Spacious 84px rows with explicit line heights & clean vertical rhythm — zero clipping!
                 uniform_list(
                     "results-list",
                     count,
                     cx.processor(|this, range: Range<usize>, _window, cx| {
+                        let p = this.palette();
+                        let loc = this.locale;
+                        let s = loc.t();
                         let mut rows = Vec::with_capacity(range.len());
                         for ix in range {
                             let Some(hit) = this.hits.get(ix) else {
@@ -2800,17 +2991,12 @@ impl MagniAppView {
                             let snippet = first_match_snippet(hit);
                             let date_str = format_date_short(hit.mtime_ms);
                             let meta_badge = if hit.match_count > 0 {
-                                format!(
-                                    "{} match{} · {}",
-                                    hit.match_count,
-                                    if hit.match_count == 1 { "" } else { "es" },
-                                    format_size(hit.size)
-                                )
+                                loc.match_count_badge(hit.match_count, &format_size(hit.size))
                             } else if hit.is_dir {
                                 if date_str.is_empty() {
-                                    "DIR".to_string()
+                                    s.badge_dir.to_string()
                                 } else {
-                                    format!("DIR · {date_str}")
+                                    format!("{} · {date_str}", s.badge_dir)
                                 }
                             } else if date_str.is_empty() {
                                 format_size(hit.size)
@@ -2821,7 +3007,7 @@ impl MagniAppView {
                             let name_el = render_highlighted_text(
                                 &hit.file_name,
                                 &hit.name_highlights,
-                                TEXT_PRIMARY,
+                                p,
                             );
 
                             let row_w = this.left_pane_width;
@@ -2837,19 +3023,19 @@ impl MagniAppView {
                                     .overflow_hidden()
                                     .cursor_pointer()
                                     .bg(if selected {
-                                        rgb(BG_SELECTED)
+                                        rgb(p.bg_selected)
                                     } else {
-                                        rgb(BG_WINDOW)
+                                        rgb(p.bg_window)
                                     })
-                                    .hover(|s| {
-                                        s.bg(if selected {
-                                            rgb(BG_SELECTED)
+                                    .hover(move |st| {
+                                        st.bg(if selected {
+                                            rgb(p.bg_selected)
                                         } else {
-                                            rgb(BG_HOVER)
+                                            rgb(p.bg_hover)
                                         })
                                     })
                                     .border_b_1()
-                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .border_color(rgb(p.border_subtle))
                                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                         this.select_index(ix, cx);
                                         if ev.click_count() >= 2 && online_click {
@@ -2863,9 +3049,9 @@ impl MagniAppView {
                                             .flex_shrink_0()
                                             .h_full()
                                             .bg(if selected {
-                                                rgb(ACCENT_BLUE)
+                                                rgb(p.accent_blue)
                                             } else {
-                                                rgb(BG_WINDOW)
+                                                rgb(p.bg_window)
                                             }),
                                     )
                                     // Main row content column with explicit pixel width (prevents uniform_list 0px collapse)
@@ -2895,6 +3081,7 @@ impl MagniAppView {
                                                             .min_w_0()
                                                             .text_sm()
                                                             .line_height(px(20.0))
+                                                            .text_color(rgb(p.text_primary))
                                                             .overflow_hidden()
                                                             .whitespace_nowrap()
                                                             .child(name_el),
@@ -2911,11 +3098,17 @@ impl MagniAppView {
                                                                         .px_1p5()
                                                                         .py_0p5()
                                                                         .rounded_sm()
-                                                                        .bg(rgb(0x3B2F14))
+                                                                        .bg(rgb(
+                                                                            p.bg_accent_amber_tint,
+                                                                        ))
                                                                         .text_xs()
                                                                         .line_height(px(14.0))
-                                                                        .text_color(rgb(ACCENT_AMBER))
-                                                                        .child("OFFLINE"),
+                                                                        .text_color(rgb(
+                                                                            p.accent_amber,
+                                                                        ))
+                                                                        .child(
+                                                                            s.badge_offline_upper,
+                                                                        ),
                                                                 )
                                                             })
                                                             .child(
@@ -2923,10 +3116,12 @@ impl MagniAppView {
                                                                     .px_1p5()
                                                                     .py_0p5()
                                                                     .rounded_sm()
-                                                                    .bg(rgb(0x1B2233))
+                                                                    .bg(rgb(p.bg_meta_pill))
                                                                     .text_xs()
                                                                     .line_height(px(14.0))
-                                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                                    .text_color(rgb(
+                                                                        p.text_secondary,
+                                                                    ))
                                                                     .child(meta_badge),
                                                             ),
                                                     ),
@@ -2937,27 +3132,27 @@ impl MagniAppView {
                                                     .w_full()
                                                     .text_xs()
                                                     .line_height(px(17.0))
-                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                    .text_color(rgb(p.text_secondary))
                                                     .overflow_hidden()
                                                     .whitespace_nowrap()
                                                     .child(hit.full_path.clone()),
                                             )
                                             // Line 3: Crisp monospace snippet pill
-                                            .when_some(snippet, |el, s| {
+                                            .when_some(snippet, |el, sn| {
                                                 el.child(
                                                     div()
                                                         .w_full()
                                                         .px_1p5()
                                                         .py_0p5()
                                                         .rounded_sm()
-                                                        .bg(rgb(BG_SNIPPET))
+                                                        .bg(rgb(p.bg_snippet))
                                                         .font_family("Consolas")
                                                         .text_xs()
                                                         .line_height(px(17.0))
-                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .text_color(rgb(p.text_muted))
                                                         .overflow_hidden()
                                                         .whitespace_nowrap()
-                                                        .child(s),
+                                                        .child(sn),
                                                 )
                                             }),
                                     ),
@@ -2973,8 +3168,9 @@ impl MagniAppView {
             })
     }
 
-    /// Item 4: Interactive draggable 6px splitter between results list and preview pane.
+    /// Interactive draggable 6px splitter between results list and preview pane.
     fn render_splitter(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let active = self.resizing_splitter;
         div()
             .id("pane-splitter")
@@ -2986,25 +3182,28 @@ impl MagniAppView {
             .justify_center()
             .cursor(CursorStyle::ResizeColumn)
             .bg(if active {
-                rgb(0x1B263B)
+                rgb(p.bg_splitter_hover)
             } else {
-                rgb(BG_WINDOW)
+                rgb(p.bg_window)
             })
-            .hover(|s| s.bg(rgb(0x1B263B)))
+            .hover(move |st| st.bg(rgb(p.bg_splitter_hover)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_splitter_mouse_down))
             .child(
                 div()
                     .w(px(if active { 2.0 } else { 1.0 }))
                     .h_full()
                     .bg(if active {
-                        rgb(ACCENT_BLUE)
+                        rgb(p.accent_blue)
                     } else {
-                        rgb(BORDER_SUBTLE)
+                        rgb(p.border_subtle)
                     }),
             )
     }
 
     fn render_preview_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let loc = self.locale;
+        let s = loc.t();
         let selected = self.hits.get(self.selected_idx);
 
         div()
@@ -3013,7 +3212,7 @@ impl MagniAppView {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG_PANEL))
+            .bg(rgb(p.bg_panel))
             .overflow_hidden()
             .child(match selected {
                 None => div()
@@ -3022,8 +3221,8 @@ impl MagniAppView {
                     .items_center()
                     .justify_center()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Select a result to inspect context & preview")
+                    .text_color(rgb(p.text_muted))
+                    .child(s.preview_select_prompt)
                     .into_any_element(),
                 Some(hit) => {
                     let path_open = hit.full_path.clone();
@@ -3040,7 +3239,7 @@ impl MagniAppView {
                                 .px_4()
                                 .py_2p5()
                                 .border_b_1()
-                                .border_color(rgb(BORDER_SUBTLE))
+                                .border_color(rgb(p.border_subtle))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -3060,7 +3259,7 @@ impl MagniAppView {
                                                 .child(
                                                     div()
                                                         .text_sm()
-                                                        .text_color(rgb(TEXT_PRIMARY))
+                                                        .text_color(rgb(p.text_primary))
                                                         .truncate()
                                                         .child(hit.file_name.clone()),
                                                 )
@@ -3070,12 +3269,11 @@ impl MagniAppView {
                                                             .flex_shrink_0()
                                                             .px_1p5()
                                                             .rounded_sm()
-                                                            .bg(rgb(0x3B2F14))
+                                                            .bg(rgb(p.bg_accent_amber_tint))
                                                             .text_xs()
-                                                            .text_color(rgb(ACCENT_AMBER))
-                                                            .child(format!(
-                                                                "OFFLINE: {}",
-                                                                hit.volume_label
+                                                            .text_color(rgb(p.accent_amber))
+                                                            .child(loc.offline_volume_badge(
+                                                                &hit.volume_label,
                                                             )),
                                                     )
                                                 }),
@@ -3083,7 +3281,7 @@ impl MagniAppView {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(TEXT_MUTED))
+                                                .text_color(rgb(p.text_muted))
                                                 .truncate()
                                                 .child(hit.full_path.clone()),
                                         ),
@@ -3105,14 +3303,14 @@ impl MagniAppView {
                                                     .px_2()
                                                     .py_1()
                                                     .rounded_sm()
-                                                    .bg(rgb(ACCENT_BLUE))
+                                                    .bg(rgb(p.accent_blue))
                                                     .text_xs()
-                                                    .text_color(rgb(0xFFFFFF))
+                                                    .text_color(rgb(p.text_on_accent))
                                                     .cursor_pointer()
                                                     .on_click(move |_, _, _| {
                                                         open_path_default(&path_open);
                                                     })
-                                                    .child("Open"),
+                                                    .child(s.btn_open),
                                             )
                                             .child(
                                                 div()
@@ -3120,16 +3318,19 @@ impl MagniAppView {
                                                     .px_2()
                                                     .py_1()
                                                     .rounded_sm()
-                                                    .bg(rgb(BG_INPUT))
+                                                    .bg(rgb(p.bg_input))
                                                     .border_1()
-                                                    .border_color(rgb(BORDER_SUBTLE))
+                                                    .border_color(rgb(p.border_subtle))
+                                                    .hover(move |st| {
+                                                        st.border_color(rgb(p.accent_blue))
+                                                    })
                                                     .text_xs()
-                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                    .text_color(rgb(p.text_secondary))
                                                     .cursor_pointer()
                                                     .on_click(move |_, _, _| {
                                                         reveal_in_file_manager(&path_reveal);
                                                     })
-                                                    .child("Explorer"),
+                                                    .child(s.btn_explorer),
                                             )
                                         })
                                         .child(
@@ -3138,16 +3339,17 @@ impl MagniAppView {
                                                 .px_2()
                                                 .py_1()
                                                 .rounded_sm()
-                                                .bg(rgb(BG_INPUT))
+                                                .bg(rgb(p.bg_input))
                                                 .border_1()
-                                                .border_color(rgb(BORDER_SUBTLE))
+                                                .border_color(rgb(p.border_subtle))
+                                                .hover(move |st| st.border_color(rgb(p.accent_blue)))
                                                 .text_xs()
-                                                .text_color(rgb(TEXT_SECONDARY))
+                                                .text_color(rgb(p.text_secondary))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.copy_selected_path(cx);
                                                 }))
-                                                .child("Copy"),
+                                                .child(s.btn_copy),
                                         ),
                                 ),
                         )
@@ -3167,6 +3369,7 @@ impl MagniAppView {
     }
 
     fn render_preview_body(&self, hit: &SearchHit) -> impl IntoElement {
+        let p = self.palette();
         let mut container = div().flex().flex_col().gap_0p5();
 
         if !hit.context_hunks.is_empty() {
@@ -3175,14 +3378,14 @@ impl MagniAppView {
                     container = container.child(
                         div()
                             .py_1()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(p.text_muted))
                             .child("  ──────────────────────────────"),
                     );
                 }
                 for line in &hunk.lines {
                     let sep = if line.is_match { ":" } else { " " };
                     let text_el = if line.is_match && !line.match_ranges.is_empty() {
-                        render_highlighted_text(&line.text, &line.match_ranges, TEXT_PRIMARY)
+                        render_highlighted_text(&line.text, &line.match_ranges, p)
                     } else {
                         StyledText::new(SharedString::from(line.text.clone()))
                     };
@@ -3195,9 +3398,9 @@ impl MagniAppView {
                             .py_0p5()
                             .rounded_sm()
                             .bg(if line.is_match {
-                                rgb(0x1E2638)
+                                rgb(p.bg_match_line)
                             } else {
-                                rgb(BG_PANEL)
+                                rgb(p.bg_panel)
                             })
                             .child(
                                 div()
@@ -3205,9 +3408,9 @@ impl MagniAppView {
                                     .flex_shrink_0()
                                     .text_right()
                                     .text_color(if line.is_match {
-                                        rgb(TEXT_LINE_NUM)
+                                        rgb(p.text_line_num)
                                     } else {
-                                        rgb(TEXT_MUTED)
+                                        rgb(p.text_muted)
                                     })
                                     .child(format!("{}{sep}", line.line_number)),
                             )
@@ -3217,9 +3420,9 @@ impl MagniAppView {
                                     .min_w_0()
                                     .line_height(px(18.0))
                                     .text_color(if line.is_match {
-                                        rgb(TEXT_PRIMARY)
+                                        rgb(p.text_primary)
                                     } else {
-                                        rgb(TEXT_SECONDARY)
+                                        rgb(p.text_secondary)
                                     })
                                     .child(text_el),
                             ),
@@ -3236,9 +3439,9 @@ impl MagniAppView {
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(BG_INPUT))
-                    .text_color(rgb(ACCENT_AMBER))
-                    .child(note.clone()),
+                    .bg(rgb(p.bg_accent_amber_tint))
+                    .text_color(rgb(p.accent_amber))
+                    .child(self.locale.preview_note(note)),
             );
         }
 
@@ -3252,7 +3455,7 @@ impl MagniAppView {
                             .w(px(40.0))
                             .flex_shrink_0()
                             .text_right()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(p.text_muted))
                             .child(format!("{}", i + 1)),
                     )
                     .child(
@@ -3260,7 +3463,7 @@ impl MagniAppView {
                             .flex_1()
                             .min_w_0()
                             .line_height(px(18.0))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(p.text_secondary))
                             .child(line.clone()),
                     ),
             );
@@ -3270,49 +3473,46 @@ impl MagniAppView {
     }
 
     fn render_status_bar(&self) -> impl IntoElement {
+        let p = self.palette();
+        let loc = self.locale;
+        let s = loc.t();
         let (dot_color, conn_label) = if self.daemon_connected {
-            (ACCENT_EMERALD, "Daemon")
+            (p.accent_emerald, s.conn_daemon)
         } else {
-            (ACCENT_AMBER, "Standalone")
+            (p.accent_amber, s.conn_standalone)
         };
 
         let telemetry = match &self.status {
-            Some(s) => format!(
-                "{} files · {} content docs · {} rich cached · {} source(s) · {} live watcher(s)",
-                s.total_files,
-                s.content_docs,
-                s.cached_text_docs,
-                s.total_volumes,
-                self.active_watchers
+            Some(st) => loc.status_telemetry(
+                st.total_files,
+                st.content_docs,
+                st.cached_text_docs,
+                st.total_volumes,
+                self.active_watchers,
             ),
-            None => "Loading index telemetry...".to_string(),
+            None => s.loading_telemetry.to_string(),
         };
 
         let query_stat = if self.is_searching {
-            "Searching...".to_string()
+            s.searching_ellipsis.to_string()
         } else if self.query_text.trim().is_empty() {
             String::new()
         } else {
             let ms = self.last_elapsed_us as f64 / 1000.0;
-            format!(
-                "{} hits ({} cand) in {:.2} ms",
-                self.hits.len(),
-                self.total_candidates,
-                ms
-            )
+            loc.query_stats(self.hits.len(), self.total_candidates, ms)
         };
 
         div()
             .h(px(30.0))
             .px_4()
-            .bg(rgb(0x0B0D12))
+            .bg(rgb(p.bg_status_bar))
             .border_t_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(p.border_subtle))
             .flex()
             .items_center()
             .justify_between()
             .text_xs()
-            .text_color(rgb(TEXT_MUTED))
+            .text_color(rgb(p.text_muted))
             .child(
                 div()
                     .flex()
@@ -3324,7 +3524,7 @@ impl MagniAppView {
                             .items_center()
                             .gap_1p5()
                             .child(div().size(px(8.0)).rounded_full().bg(rgb(dot_color)))
-                            .child(div().text_color(rgb(TEXT_SECONDARY)).child(conn_label)),
+                            .child(div().text_color(rgb(p.text_secondary)).child(conn_label)),
                     )
                     .child(telemetry),
             )
@@ -3334,23 +3534,20 @@ impl MagniAppView {
                     .items_center()
                     .gap_3()
                     .when_some(self.toast_msg.clone(), |el, msg| {
-                        el.child(div().text_color(rgb(ACCENT_EMERALD)).child(msg))
+                        el.child(div().text_color(rgb(p.accent_emerald)).child(msg))
                     })
                     .when(!query_stat.is_empty(), |el| {
                         el.child(
                             div()
                                 .text_color(if self.is_searching {
-                                    rgb(ACCENT_AMBER)
+                                    rgb(p.accent_amber)
                                 } else {
-                                    rgb(ACCENT_BLUE)
+                                    rgb(p.accent_blue)
                                 })
                                 .child(query_stat),
                         )
                     })
-                    .child(format!(
-                        "↑↓ Select · Enter Open · {} Toggle · Esc Hide · Ctrl+Q Quit",
-                        self.tray.hotkey_label()
-                    )),
+                    .child(loc.status_shortcuts(&self.tray.hotkey_label())),
             )
     }
 }
@@ -3540,6 +3737,7 @@ impl Element for SearchInputElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let view = self.view.read(cx);
+        let p = view.palette();
         let content = view.query_text.clone();
         let selected_range = view.selected_range.clone();
         let cursor = view.cursor_offset();
@@ -3549,7 +3747,7 @@ impl Element for SearchInputElement {
 
         let is_empty = content.is_empty();
         let (display_text, text_color) = if is_empty {
-            (SharedString::from(placeholder), rgb(TEXT_MUTED).into())
+            (SharedString::from(placeholder), rgb(p.text_muted).into())
         } else {
             (SharedString::from(content), style.color)
         };
@@ -3573,9 +3771,9 @@ impl Element for SearchInputElement {
                         },
                         TextRun {
                             len: mr.end - mr.start,
-                            color: rgb(ACCENT_AMBER).into(),
+                            color: rgb(p.accent_amber).into(),
                             underline: Some(UnderlineStyle {
-                                color: Some(rgb(ACCENT_AMBER).into()),
+                                color: Some(rgb(p.accent_amber).into()),
                                 thickness: px(1.5),
                                 wavy: false,
                             }),
@@ -3618,7 +3816,7 @@ impl Element for SearchInputElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.0), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(ACCENT_BLUE),
+                    rgb(p.accent_blue),
                 )),
             )
         } else {
@@ -3634,7 +3832,7 @@ impl Element for SearchInputElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x3B82F644),
+                    rgba(p.selection_bg),
                 )),
                 None,
             )
@@ -3695,6 +3893,10 @@ impl Render for MagniAppView {
             self.pending_focus = false;
             window.focus(&self.focus_handle);
         }
+        if !self.titlebar_theme_synced {
+            self.titlebar_theme_synced = self.tray.set_window_dark_mode(self.theme.is_dark());
+        }
+        let p = self.palette();
         div()
             .key_context("MagniSpotlight")
             .track_focus(&self.focus_handle)
@@ -3707,8 +3909,8 @@ impl Render for MagniAppView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG_WINDOW))
-            .text_color(rgb(TEXT_PRIMARY))
+            .bg(rgb(p.bg_window))
+            .text_color(rgb(p.text_primary))
             .child(self.render_top_bar(cx))
             .children(self.render_filter_bar(cx))
             .children(self.render_indexing_progress_bar())
@@ -3790,11 +3992,11 @@ async fn poll_backend_events(
 fn render_highlighted_text(
     text: &str,
     ranges: &[(usize, usize)],
-    _base_color: u32,
+    palette: ThemePalette,
 ) -> StyledText {
     let highlight = HighlightStyle {
-        color: Some(rgb(ACCENT_AMBER).into()),
-        background_color: Some(rgba(0xF59E0B33).into()),
+        color: Some(rgb(palette.highlight_text).into()),
+        background_color: Some(rgba(palette.highlight_bg).into()),
         ..Default::default()
     };
 
