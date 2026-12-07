@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use theme::ThemeMode;
-use tray::TrayHandle;
+use tray::{SingleInstanceGuard, TrayHandle, activate_existing_instance};
 use ui::MagniAppView;
 
 #[derive(Debug, Parser)]
@@ -64,6 +64,15 @@ fn main() {
         .init();
 
     let args = Args::parse();
+
+    let Some(_instance_guard) = SingleInstanceGuard::acquire() else {
+        tracing::info!("another MyMagni instance is already running; activating existing window");
+        if !args.minimized || args.query.is_some() {
+            activate_existing_instance(args.query.as_deref());
+        }
+        return;
+    };
+
     let mut config = MagniConfig::default();
     if let Some(dir) = args.data_dir {
         config.data_dir = dir;

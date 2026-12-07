@@ -403,6 +403,18 @@ impl MagniAppView {
                 self.pending_focus = true;
                 cx.notify();
             }
+            TrayEvent::SetQueryAndShow(query) => {
+                self.open_dropdown = None;
+                self.show_about_modal = false;
+                let end = query.len();
+                self.query_text = query;
+                self.selected_range = end..end;
+                self.selection_reversed = false;
+                self.marked_range = None;
+                self.trigger_search();
+                self.pending_focus = true;
+                cx.notify();
+            }
             TrayEvent::ShowAbout => {
                 self.open_dropdown = None;
                 self.show_about_modal = true;

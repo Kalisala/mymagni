@@ -1,7 +1,9 @@
 #[derive(Debug, Clone)]
 pub enum TrayEvent {
-    /// Global hotkey or tray left-click toggled the window (true = now visible).
+    /// Global hotkey, tray left-click, or second-instance launch brought the window up.
     WindowShown,
+    /// Second instance launched with `-q <query>` forwarded its query to the running window.
+    SetQueryAndShow(String),
     ShowAbout,
     SyncAll,
     Quit,
@@ -17,15 +19,20 @@ mod imp {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{
+        BOOL, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
+        POINT, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         BI_BITFIELDS, BITMAPV5HEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
     };
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_SPACE,
     };
@@ -34,17 +41,17 @@ mod imp {
         Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, BringWindowToTop, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-        DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
-        GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId,
-        HICON, ICONINFO, IsIconic, IsWindowVisible, KillTimer, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-        MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
-        TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_COMMAND,
-        WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-        WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreateIconIndirect,
+        CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+        DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetForegroundWindow,
+        GetMessageW, GetWindowTextW, GetWindowThreadProcessId, HICON, ICONINFO, IsIconic,
+        IsWindowVisible, KillTimer, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
+        SetWindowPos, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_COMMAND, WM_CONTEXTMENU,
+        WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     const TRAY_ICON_SIZE: i32 = 32;
@@ -56,6 +63,98 @@ mod imp {
     const WM_TRAY_ICON: u32 = WM_USER + 1;
     const WM_UPDATE_STATE: u32 = WM_USER + 2;
     const WM_SHUTDOWN_TRAY: u32 = WM_USER + 3;
+    const WM_ACTIVATE_EXISTING: u32 = WM_USER + 4;
+
+    const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\MyMagni.SingleInstance.v1";
+    const TRAY_WINDOW_CLASS: &str = "MyMagniTrayWindowClass";
+    const TRAY_WINDOW_TITLE: &str = "MyMagniTrayHidden";
+    const COPYDATA_QUERY_MAGIC: usize = 0x4D47_5152; // 'MGQR'
+
+    /// Holds a Windows named mutex ensuring only one `mymagni` instance runs per user session.
+    pub struct SingleInstanceGuard {
+        handle: HANDLE,
+    }
+
+    impl SingleInstanceGuard {
+        /// Try to acquire the default single-instance mutex.
+        /// Returns `None` if another instance of MyMagni is already running.
+        pub fn acquire() -> Option<Self> {
+            Self::acquire_named(SINGLE_INSTANCE_MUTEX_NAME)
+        }
+
+        pub(crate) fn acquire_named(name: &str) -> Option<Self> {
+            let wide = to_wide_null(name);
+            unsafe {
+                let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+                if handle.is_null() {
+                    tracing::warn!("CreateMutexW failed for single-instance guard");
+                    return Some(Self {
+                        handle: std::ptr::null_mut(),
+                    });
+                }
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    CloseHandle(handle);
+                    return None;
+                }
+                Some(Self { handle })
+            }
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Bring the already-running MyMagni instance to the foreground (and optionally forward `-q`).
+    pub fn activate_existing_instance(query: Option<&str>) {
+        let class_wide = to_wide_null(TRAY_WINDOW_CLASS);
+        let title_wide = to_wide_null(TRAY_WINDOW_TITLE);
+
+        let mut tray_hwnd: HWND = std::ptr::null_mut();
+        for _ in 0..10 {
+            tray_hwnd = unsafe { FindWindowW(class_wide.as_ptr(), title_wide.as_ptr()) };
+            if !tray_hwnd.is_null() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        if tray_hwnd.is_null() {
+            return;
+        }
+
+        unsafe {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(tray_hwnd, &mut pid);
+            if pid != 0 {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+
+            if let Some(q) = query.filter(|s| !s.is_empty()) {
+                let bytes = q.as_bytes();
+                let cds = COPYDATASTRUCT {
+                    dwData: COPYDATA_QUERY_MAGIC,
+                    cbData: bytes.len().min(16 * 1024) as u32,
+                    lpData: bytes.as_ptr() as *mut core::ffi::c_void,
+                };
+                SendMessageW(
+                    tray_hwnd,
+                    WM_COPYDATA,
+                    0,
+                    &cds as *const COPYDATASTRUCT as LPARAM,
+                );
+            } else {
+                PostMessageW(tray_hwnd, WM_ACTIVATE_EXISTING, 0, 0);
+            }
+        }
+    }
 
     const MENU_OPEN: usize = 1001;
     const MENU_STATUS: usize = 1002;
@@ -500,6 +599,40 @@ mod imp {
                         sync_tray_visual(tl, false);
                         return 0;
                     }
+                    WM_ACTIVATE_EXISTING => {
+                        if let Some(app_hwnd) = find_app_hwnd() {
+                            show_and_focus_hwnd(app_hwnd);
+                        }
+                        let _ = tl.shared.lock().evt_tx.send(TrayEvent::WindowShown);
+                        return 0;
+                    }
+                    WM_COPYDATA => {
+                        if lparam != 0 {
+                            let cds = &*(lparam as *const COPYDATASTRUCT);
+                            if cds.dwData == COPYDATA_QUERY_MAGIC
+                                && !cds.lpData.is_null()
+                                && cds.cbData > 0
+                                && cds.cbData <= 16 * 1024
+                            {
+                                let slice = std::slice::from_raw_parts(
+                                    cds.lpData as *const u8,
+                                    cds.cbData as usize,
+                                );
+                                if let Ok(query) = std::str::from_utf8(slice) {
+                                    if let Some(app_hwnd) = find_app_hwnd() {
+                                        show_and_focus_hwnd(app_hwnd);
+                                    }
+                                    let _ = tl
+                                        .shared
+                                        .lock()
+                                        .evt_tx
+                                        .send(TrayEvent::SetQueryAndShow(query.to_string()));
+                                    return 1;
+                                }
+                            }
+                        }
+                        return 0;
+                    }
                     WM_TIMER if wparam == ANIM_TIMER_ID => {
                         let (indexing, tooltip) = {
                             let st = tl.shared.lock();
@@ -540,8 +673,8 @@ mod imp {
     fn run_tray_loop(shared: Arc<Mutex<SharedState>>) {
         unsafe {
             let hinstance = GetModuleHandleW(std::ptr::null());
-            let class_name = to_wide_null("MyMagniTrayWindowClass");
-            let wnd_title = to_wide_null("MyMagniTrayHidden");
+            let class_name = to_wide_null(TRAY_WINDOW_CLASS);
+            let wnd_title = to_wide_null(TRAY_WINDOW_TITLE);
 
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wnd_proc),
@@ -651,6 +784,16 @@ mod imp {
     use crate::i18n::Locale;
     use std::sync::mpsc::{self, Receiver};
 
+    pub struct SingleInstanceGuard;
+
+    impl SingleInstanceGuard {
+        pub fn acquire() -> Option<Self> {
+            Some(Self)
+        }
+    }
+
+    pub fn activate_existing_instance(_query: Option<&str>) {}
+
     #[derive(Clone)]
     pub struct TrayHandle;
 
@@ -673,4 +816,33 @@ mod imp {
     }
 }
 
-pub use imp::TrayHandle;
+pub use imp::{SingleInstanceGuard, TrayHandle, activate_existing_instance};
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::imp::SingleInstanceGuard;
+
+    #[test]
+    fn single_instance_guard_blocks_duplicate_until_dropped() {
+        let name = format!(
+            "Local\\MyMagni.TestSingleInstance.{}",
+            std::process::id()
+        );
+        let first = SingleInstanceGuard::acquire_named(&name);
+        assert!(first.is_some(), "first acquisition should succeed");
+
+        let duplicate = SingleInstanceGuard::acquire_named(&name);
+        assert!(
+            duplicate.is_none(),
+            "second acquisition while guard is held must be rejected"
+        );
+
+        drop(first);
+
+        let after_drop = SingleInstanceGuard::acquire_named(&name);
+        assert!(
+            after_drop.is_some(),
+            "acquisition after guard drop should succeed"
+        );
+    }
+}

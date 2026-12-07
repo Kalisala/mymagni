@@ -32,7 +32,7 @@
 
 ## Install (Windows)
 
-Download `mymagni-0.1.3-x86_64.msi` from the [Releases](../../releases) page and run the installer. You can choose whether to install:
+Download `mymagni-0.1.4-x86_64.msi` from the [Releases](../../releases) page and run the installer. You can choose whether to install:
 
 - **NTFS USN Journal Service** (automatic millisecond NTFS diffs)
 - **Desktop Shortcut**
