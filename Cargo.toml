@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/magni-core",
+    "crates/magni-proto",
     "crates/magni-extract",
     "crates/magni-fs",
     "crates/magni-index",

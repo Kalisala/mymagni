@@ -3,7 +3,6 @@
 //! These types cross the IPC boundary (`magnid` <-> MyMagni / MyMD / CLI), so they are kept
 //! plain, serde-friendly and independent of the index internals.
 
-use crate::volume::VolumeId;
 use serde::{Deserialize, Serialize};
 
 /// Syntactic form of a link found in a Markdown note.
@@ -90,7 +89,8 @@ pub enum CollectionKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionInfo {
-    pub volume_id: VolumeId,
+    /// Volume identifier (`magni_core::VolumeId` string form).
+    pub volume_id: String,
     pub kind: CollectionKind,
     pub root_full_path: String,
     /// Forward-slash path of the collection root relative to the volume root (`""` = volume root).

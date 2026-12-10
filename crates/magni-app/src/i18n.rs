@@ -628,6 +628,8 @@ pub struct Strings {
     // Preview pane
     pub preview_select_prompt: &'static str,
     pub btn_open: &'static str,
+    pub btn_open_mymd: &'static str,
+    pub btn_open_default_app: &'static str,
     pub btn_explorer: &'static str,
     pub btn_copy: &'static str,
 
@@ -758,6 +760,8 @@ pub const EN: Strings = Strings {
 
     preview_select_prompt: "Select a result to inspect context & preview",
     btn_open: "Open",
+    btn_open_mymd: "Open in MyMD",
+    btn_open_default_app: "Default app",
     btn_explorer: "Explorer",
     btn_copy: "Copy",
 
@@ -885,6 +889,8 @@ pub const ZH_TW: Strings = Strings {
 
     preview_select_prompt: "選擇一筆結果以檢視上下文與預覽",
     btn_open: "開啟",
+    btn_open_mymd: "以 MyMD 開啟",
+    btn_open_default_app: "預設程式",
     btn_explorer: "檔案總管",
     btn_copy: "複製路徑",
 

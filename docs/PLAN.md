@@ -86,7 +86,7 @@ MyMagni grows from machine-wide search into a **local knowledge engine**: it ind
 - **Measured (release, Windows 11):** 10K notes / 50 MB parsed in ~325 ms (warm cache; first read of freshly written files is dominated by Defender scanning); unchanged rescan 0 parsed / ~200 ms; typical backlink query ~0.1 ms; live edit → backlinks visible after the watcher debounce (< 1 s end-to-end via `magnid`).
 - **Shipped surface:** `magni-core::links` (shared types), `magni-index::links` (`parse`, `index`, persistence at `<data>/links/<volume>.links`), IPC protocol v2 (`PROTO_VERSION = 2`; `Hello`, `Backlinks`, `Outlinks`, `ResolveLink`, `CompleteLink`, `Tags`, `ByTag`, `ListCollections`, `SetCollection`), CLI `magni backlinks | links | tags [--tag] | collections [add|remove]`, `IndexStatus.link_collections / link_notes`.
 
-## K2 — MyMD Integration v1 · M
+## K2 — MyMD Integration v1 · M — ✅ implemented (MyMagni branch `k2-mymd-integration`, MyMD branch `k2-knowledge-client`)
 
 - Split protocol types out of `magni-ipc` into a lightweight client crate (serde + bincode + sync Named Pipe, **no tokio**) to protect MyMD's small binary size.
 - MyMD:
@@ -95,6 +95,13 @@ MyMagni grows from machine-wide search into a **local knowledge engine**: it ind
   - **Backlinks** sidebar tab beside Files / Outline; hidden when daemon is unreachable.
 - MyMagni: setting "Open Markdown with: MyMD / system default" (MyMD detected via install path); Markdown hits open in a **new** MyMD window at the hit line (D3).
 - **Acceptance:** clicking a hit opens MyMD at the right line; Backlinks update live while editing.
+- **Shipped:**
+  - `crates/magni-proto`: standalone client crate (serde + serde_json only, sync Named Pipe / Unix socket client, link types). `magni-core` re-exports its link types; `magni-ipc` tests enforce wire compatibility; vendored verbatim into MyMD at `vendor/magni-proto` (see its `VENDORED.md`).
+  - MyMagni app: Markdown hits (Enter, double-click, Open) launch a new MyMD window with `--line <first match>`; a "Default app" button keeps the OS association one click away. MyMD is found via `MYMD_EXE`, `%ProgramFiles%\MyMD`, `%LOCALAPPDATA%\Programs\MyMD`, then `PATH`. `ui_prefs.json` → `"markdown_opener": "system"` opts out.
+  - MyMD: `path --line N [--col N]` and `path:line[:col]`; `[[wikilinks]]` rendered (pulldown-cmark wikilinks) and followed via `ResolveLink` (ambiguous / missing targets reported by toast; local sibling/name fallback without the engine); `[[` completion (notes, aliases, attachments) from `CompleteLink`, falling back to a bounded local folder scan; **Backlinks** sidebar tab (only shown when the engine answers `Hello` with proto ≥ 2), refreshed every 3 s while visible and after save, click → open source note at the link's line/col. All IPC runs on a worker thread.
+  - MyMD config: unknown `side_panel_tab` values now fall back to `Files` instead of resetting the whole config (older MyMD builds still reset on `"Backlinks"` — note for downgrades).
+- **Verified end-to-end** against a live `magnid`: launch-at-line, Backlinks panel, backlink click-through, wikilink follow (resolved / ambiguous / missing), `[[` popup with alias and duplicate-name disambiguation.
+- **Follow-ups (not in K2):** MyMD renders YAML frontmatter as text (enable metadata blocks in its preview); `![[embed]]` of notes is shown as an image link only.
 
 ## K3 — Sidecar Annotations · M
 

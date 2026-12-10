@@ -871,6 +871,79 @@ fn load_file_preview(full_path: &str, online: bool) -> (Vec<String>, Option<Prev
     }
 }
 
+/// Whether Markdown hits open in MyMD (set from `UiPrefs::markdown_opener` at startup).
+static PREFER_MYMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_prefer_mymd(prefer: bool) {
+    PREFER_MYMD.store(prefer, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Markdown files open in MyMD (the knowledge front-end) when it is installed.
+pub fn is_markdown_path(full_path: &str) -> bool {
+    let lower = full_path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+/// Locate the MyMD executable: `MYMD_EXE`, the MSI install folders, then `PATH`. Cached.
+pub fn find_mymd() -> Option<PathBuf> {
+    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let exe = if cfg!(windows) { "mymd.exe" } else { "mymd" };
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(p) = std::env::var("MYMD_EXE") {
+                candidates.push(PathBuf::from(p));
+            }
+            for var in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
+                if let Ok(base) = std::env::var(var) {
+                    candidates.push(PathBuf::from(base).join("MyMD").join(exe));
+                }
+            }
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                candidates.push(PathBuf::from(local).join("Programs").join("MyMD").join(exe));
+            }
+            if let Some(paths) = std::env::var_os("PATH") {
+                candidates.extend(std::env::split_paths(&paths).map(|d| d.join(exe)));
+            }
+            candidates.into_iter().find(|p| p.is_file())
+        })
+        .clone()
+}
+
+/// Line of the first content match in a hit (1-based), if any.
+pub fn first_match_line(hit: &magni_core::SearchHit) -> Option<u64> {
+    hit.context_hunks
+        .iter()
+        .flat_map(|h| h.lines.iter())
+        .find(|l| l.is_match)
+        .map(|l| l.line_number)
+}
+
+/// Open a search hit: Markdown goes to a new MyMD window at `line` (decision D3) when MyMD is
+/// installed and preferred; everything else uses the OS default application.
+pub fn open_hit_path(full_path: &str, line: Option<u64>) {
+    if is_markdown_path(full_path) && PREFER_MYMD.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(exe) = find_mymd() {
+            if open_in_mymd(&exe, full_path, line) {
+                return;
+            }
+        }
+    }
+    open_path_default(full_path);
+}
+
+fn open_in_mymd(exe: &Path, full_path: &str, line: Option<u64>) -> bool {
+    if !Path::new(full_path).exists() {
+        return false;
+    }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(full_path);
+    if let Some(line) = line {
+        cmd.arg("--line").arg(line.to_string());
+    }
+    cmd.spawn().is_ok()
+}
+
 /// Open a file using the OS default application.
 pub fn open_path_default(full_path: &str) {
     let p = PathBuf::from(full_path);

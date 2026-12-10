@@ -81,6 +81,7 @@ fn main() {
         config.pipe_name = pipe;
     }
     let prefs = UiPrefs::load(&config.data_dir);
+    backend::set_prefer_mymd(prefs.markdown_opener != Some(prefs::MarkdownOpener::System));
     let initial_theme = prefs.effective_theme(args.theme);
     let initial_locale = prefs.effective_locale(args.lang);
     tracing::info!(

@@ -522,7 +522,7 @@ impl VolumeLinkIndex {
         self.collections
             .iter()
             .map(|(root, maps)| CollectionInfo {
-                volume_id: self.volume_id.clone(),
+                volume_id: self.volume_id.0.clone(),
                 kind: roots.get(root).copied().unwrap_or(CollectionKind::Manual),
                 root_full_path: info.resolve_path(root),
                 root_rel_path: root.clone(),

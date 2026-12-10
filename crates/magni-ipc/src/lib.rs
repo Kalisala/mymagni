@@ -14,7 +14,8 @@ const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// IPC protocol version. Bump when requests/responses change incompatibly.
 /// v1: original search/index protocol. v2: `Hello` handshake + K1 link-graph requests.
-pub const PROTO_VERSION: u32 = 2;
+/// Shared with the vendored client crate `magni-proto`.
+pub const PROTO_VERSION: u32 = magni_proto::PROTO_VERSION;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
@@ -159,5 +160,82 @@ pub async fn send_request(pipe_name: &str, req: &IpcRequest) -> Result<IpcRespon
             .with_context(|| format!("failed to connect to magnid daemon at {pipe_name}"))?;
         write_frame(&mut stream, req).await?;
         read_frame(&mut stream).await
+    }
+}
+
+#[cfg(test)]
+mod wire_compat {
+    //! `magni-proto` (vendored into MyMD) must stay wire-compatible with this crate.
+    use super::*;
+    use magni_core::{BacklinksResponse, LinkCompletion, LinkKind, NoteLink};
+    use magni_proto::{ClientRequest, ClientResponse};
+
+    fn via_json<A: Serialize, B: for<'de> Deserialize<'de>>(a: &A) -> B {
+        serde_json::from_slice(&serde_json::to_vec(a).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn client_requests_decode_as_ipc_requests() {
+        let reqs = vec![
+            ClientRequest::Ping,
+            ClientRequest::Hello { client: "mymd".into(), proto_version: 2 },
+            ClientRequest::Backlinks { path: "C:/v/a.md".into() },
+            ClientRequest::Outlinks { path: "C:/v/a.md".into() },
+            ClientRequest::ResolveLink { from: "C:/v/a.md".into(), target: "b#h|x".into() },
+            ClientRequest::CompleteLink { from: "C:/v/a.md".into(), prefix: "p".into(), limit: 9 },
+            ClientRequest::Tags { scope: None },
+            ClientRequest::ByTag { tag: "t".into(), scope: Some("C:/v".into()) },
+            ClientRequest::ListCollections,
+        ];
+        for r in reqs {
+            let ipc: IpcRequest = via_json(&r);
+            let back: ClientRequest = via_json(&ipc);
+            assert_eq!(format!("{r:?}"), format!("{back:?}"));
+        }
+    }
+
+    #[test]
+    fn ipc_link_responses_decode_as_client_responses() {
+        let link = NoteLink {
+            kind: LinkKind::Wiki,
+            target: "b".into(),
+            anchor: Some("h".into()),
+            alias: None,
+            line: 3,
+            col: 1,
+            context: "x [[b#h]]".into(),
+        };
+        let resps = vec![
+            IpcResponse::Pong,
+            IpcResponse::Error { message: "nope".into() },
+            IpcResponse::Hello { proto_version: PROTO_VERSION, server_version: "0.1.4".into() },
+            IpcResponse::Backlinks(BacklinksResponse {
+                full_path: "C:/v/b.md".into(),
+                collection_root: "C:/v".into(),
+                backlinks: vec![magni_core::Backlink {
+                    source_full_path: "C:/v/a.md".into(),
+                    source_rel_path: "v/a.md".into(),
+                    source_title: "a".into(),
+                    link: link.clone(),
+                }],
+                elapsed_us: 1,
+            }),
+            IpcResponse::LinkTarget(magni_core::LinkTarget::Ambiguous { candidates: vec!["x".into()] }),
+            IpcResponse::Completions(vec![LinkCompletion {
+                insert: "b".into(),
+                label: "b".into(),
+                full_path: "C:/v/b.md".into(),
+                rel_path: "v/b.md".into(),
+                via_alias: None,
+            }]),
+            IpcResponse::Tags(vec![]),
+            IpcResponse::Notes(vec!["C:/v/a.md".into()]),
+            IpcResponse::Collections(vec![]),
+        ];
+        for r in resps {
+            let c: ClientResponse = via_json(&r);
+            let back: IpcResponse = via_json(&c);
+            assert_eq!(format!("{r:?}"), format!("{back:?}"));
+        }
     }
 }

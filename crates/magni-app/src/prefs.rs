@@ -12,6 +12,16 @@ pub struct UiPrefs {
     pub theme: Option<ThemeMode>,
     #[serde(default)]
     pub locale: Option<Locale>,
+    /// Which app opens Markdown hits: MyMD (default when installed) or the OS default.
+    #[serde(default)]
+    pub markdown_opener: Option<MarkdownOpener>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkdownOpener {
+    Mymd,
+    System,
 }
 
 impl UiPrefs {
@@ -71,6 +81,7 @@ mod tests {
         let prefs = UiPrefs {
             theme: Some(ThemeMode::Light),
             locale: Some(Locale::ZhTw),
+            markdown_opener: Some(MarkdownOpener::System),
         };
         prefs.save(&dir);
 

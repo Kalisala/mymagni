@@ -1,7 +1,7 @@
 use crate::assets::logo_image;
 use crate::backend::{
-    BackendEvent, IndexingStage, PreviewNote, SearchBackend, open_path_default,
-    reveal_in_file_manager,
+    BackendEvent, IndexingStage, PreviewNote, SearchBackend, find_mymd, first_match_line,
+    is_markdown_path, open_hit_path, open_path_default, reveal_in_file_manager,
 };
 use crate::i18n::Locale;
 use crate::prefs::UiPrefs;
@@ -357,6 +357,8 @@ impl MagniAppView {
         let prefs = UiPrefs {
             theme: Some(self.theme),
             locale: Some(self.locale),
+            // Not editable in the UI yet: preserve whatever is in ui_prefs.json.
+            markdown_opener: UiPrefs::load(&self.data_dir).markdown_opener,
         };
         prefs.save(&self.data_dir);
     }
@@ -1112,7 +1114,7 @@ impl MagniAppView {
                     if ctrl {
                         reveal_in_file_manager(&hit.full_path);
                     } else if hit.online {
-                        open_path_default(&hit.full_path);
+                        open_hit_path(&hit.full_path, first_match_line(hit));
                     } else {
                         self.toast_msg = Some(self.locale.t().toast_offline_cannot_open.into());
                         cx.notify();
@@ -2999,6 +3001,7 @@ impl MagniAppView {
                             let selected = ix == this.selected_idx;
                             let full_path_click = hit.full_path.clone();
                             let online_click = hit.online;
+                            let line_click = first_match_line(hit);
 
                             let snippet = first_match_snippet(hit);
                             let date_str = format_date_short(hit.mtime_ms);
@@ -3051,7 +3054,7 @@ impl MagniAppView {
                                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                         this.select_index(ix, cx);
                                         if ev.click_count() >= 2 && online_click {
-                                            open_path_default(&full_path_click);
+                                            open_hit_path(&full_path_click, line_click);
                                         }
                                     }))
                                     // Dedicated 3px left selection indicator bar
@@ -3240,6 +3243,11 @@ impl MagniAppView {
                     let path_open = hit.full_path.clone();
                     let path_reveal = hit.full_path.clone();
                     let is_online = hit.online;
+                    let line_open = first_match_line(hit);
+                    // Markdown opens in MyMD; offer the OS default app as a secondary choice.
+                    let path_open_default = hit.full_path.clone();
+                    let offer_default_app =
+                        is_markdown_path(&hit.full_path) && find_mymd().is_some();
 
                     div()
                         .flex_1()
@@ -3320,10 +3328,36 @@ impl MagniAppView {
                                                     .text_color(rgb(p.text_on_accent))
                                                     .cursor_pointer()
                                                     .on_click(move |_, _, _| {
-                                                        open_path_default(&path_open);
+                                                        open_hit_path(&path_open, line_open);
                                                     })
-                                                    .child(s.btn_open),
+                                                    .child(if offer_default_app {
+                                                        s.btn_open_mymd
+                                                    } else {
+                                                        s.btn_open
+                                                    }),
                                             )
+                                            .when(offer_default_app, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id("btn-open-default")
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_sm()
+                                                        .bg(rgb(p.bg_input))
+                                                        .border_1()
+                                                        .border_color(rgb(p.border_subtle))
+                                                        .hover(move |st| {
+                                                            st.border_color(rgb(p.accent_blue))
+                                                        })
+                                                        .text_xs()
+                                                        .text_color(rgb(p.text_secondary))
+                                                        .cursor_pointer()
+                                                        .on_click(move |_, _, _| {
+                                                            open_path_default(&path_open_default);
+                                                        })
+                                                        .child(s.btn_open_default_app),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .id("btn-explorer")

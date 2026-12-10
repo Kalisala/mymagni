@@ -3352,6 +3352,7 @@ name = "magni-core"
 version = "0.1.4"
 dependencies = [
  "chrono",
+ "magni-proto",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -3433,9 +3434,18 @@ dependencies = [
  "magni-core",
  "magni-fs",
  "magni-index",
+ "magni-proto",
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "magni-proto"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

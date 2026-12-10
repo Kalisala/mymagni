@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+magni-proto = { path = "../magni-proto" }
 chrono.workspace = true
 serde.workspace = true
 thiserror.workspace = true
