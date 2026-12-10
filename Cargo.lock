@@ -3606,7 +3606,9 @@ dependencies = [
  "magni-fs",
  "magni-index",
  "magni-ipc",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

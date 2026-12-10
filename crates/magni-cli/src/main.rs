@@ -1,3 +1,5 @@
+mod mcp;
+
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use magni_core::{
@@ -245,6 +247,15 @@ enum Commands {
         action: Option<SavedCommands>,
     },
 
+    /// Read-only MCP (Model Context Protocol) stdio server and collection allowlist.
+    Mcp {
+        /// Expose folder(s) for this MCP server session (in addition to `magni mcp expose`).
+        #[arg(long = "expose")]
+        expose: Vec<PathBuf>,
+        #[command(subcommand)]
+        action: Option<McpCommands>,
+    },
+
     /// Stop the running `magnid` daemon.
     Stop,
 
@@ -369,6 +380,25 @@ enum SavedCommands {
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpCommands {
+    /// Start the read-only stdio MCP server (default when no subcommand is given).
+    Serve {
+        /// Expose folder(s) for this MCP server session (in addition to `magni mcp expose`).
+        #[arg(long = "expose")]
+        expose: Vec<PathBuf>,
+    },
+    /// Show collections currently exposed to MCP.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Expose a collection or folder to the MCP server (saved in `<data>/mcp.json`).
+    Expose { path: PathBuf },
+    /// Remove a collection or folder from the MCP allowlist.
+    Unexpose { path: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1168,6 +1198,68 @@ async fn main() -> Result<()> {
             }
         },
 
+        Commands::Mcp { expose, action } => match action {
+            None => {
+                let mut roots = mcp::McpConfig::load(&config.data_dir).exposed;
+                roots.extend(expose.into_iter().map(|p| absolute(&p)));
+                let server = mcp::McpServer::new(
+                    config.clone(),
+                    cli.standalone,
+                    mcp::McpScope::from_roots(roots),
+                );
+                server.serve_stdio().await?;
+            }
+            Some(McpCommands::Serve { expose: extra }) => {
+                let mut roots = mcp::McpConfig::load(&config.data_dir).exposed;
+                roots.extend(expose.into_iter().chain(extra).map(|p| absolute(&p)));
+                let server = mcp::McpServer::new(
+                    config.clone(),
+                    cli.standalone,
+                    mcp::McpScope::from_roots(roots),
+                );
+                server.serve_stdio().await?;
+            }
+            Some(McpCommands::Status { json }) => {
+                let cfg = mcp::McpConfig::load(&config.data_dir);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&cfg)?);
+                } else if cfg.exposed.is_empty() {
+                    println!("No collections are exposed to MCP.");
+                    println!("Run `magni mcp expose <path>` or pass `magni mcp --expose <path>`.");
+                } else {
+                    println!("Exposed MCP collections ({}):", cfg.exposed.len());
+                    for p in &cfg.exposed {
+                        println!("  {}", p.display());
+                    }
+                }
+            }
+            Some(McpCommands::Expose { path }) => {
+                let abs = absolute(&path);
+                if !abs.exists() {
+                    bail!("path does not exist: {}", abs.display());
+                }
+                let mut cfg = mcp::McpConfig::load(&config.data_dir);
+                let added = cfg.expose(abs.clone());
+                cfg.save(&config.data_dir)?;
+                if added {
+                    println!("Exposed to MCP: {}", abs.display());
+                } else {
+                    println!("Already exposed to MCP: {}", abs.display());
+                }
+            }
+            Some(McpCommands::Unexpose { path }) => {
+                let abs = absolute(&path);
+                let mut cfg = mcp::McpConfig::load(&config.data_dir);
+                let removed = cfg.unexpose(&abs);
+                cfg.save(&config.data_dir)?;
+                if removed {
+                    println!("Removed from MCP: {}", abs.display());
+                } else {
+                    println!("Was not exposed to MCP: {}", abs.display());
+                }
+            }
+        },
+
         Commands::Bench { count, dir, query } => {
             run_bench(count, dir, &query)?;
         }
@@ -1261,6 +1353,7 @@ fn min_proto(req: &IpcRequest) -> u32 {
         | IpcRequest::SemanticStatus
         | IpcRequest::SetSemanticRoot { .. }
         | IpcRequest::SemanticSetup => 4,
+        IpcRequest::ReadChunk { .. } => 5,
         // Tag listings merge user tags since v3.
         _ => 3,
     }
@@ -1388,6 +1481,12 @@ fn engine_standalone(config: &MagniConfig, req: IpcRequest) -> Result<IpcRespons
             semantic_setup_with_progress(&mgr)?;
             IpcResponse::Ack { message: "semantic model installed".into() }
         }
+        IpcRequest::ReadChunk {
+            path,
+            start_line,
+            max_lines,
+            anchor,
+        } => IpcResponse::Chunk(mgr.read_chunk(&path, start_line, max_lines, anchor.as_deref())?),
         other => bail!("not a knowledge-engine request: {other:?}"),
     };
     Ok(resp)

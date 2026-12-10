@@ -17,8 +17,9 @@ use crate::content::store::passes_filters;
 use crate::manager::IndexManager;
 use anyhow::{Context, Result, anyhow, bail};
 use magni_core::{
-    ContextHunk, ContextLine, FileRecord, ModelState, Query, RelatedItem, RelatedReason,
-    RelatedResponse, SearchHit, SemanticMatch, SemanticRoot, SemanticStatus, VolumeId, VolumeInfo,
+    ChunkReadResult, ContextHunk, ContextLine, FileRecord, ModelState, Query, RelatedItem,
+    RelatedReason, RelatedResponse, SearchHit, SemanticMatch, SemanticRoot, SemanticStatus,
+    VolumeId, VolumeInfo,
 };
 use magni_embed::{E5_SMALL, EmbedKind, Embedder, OnnxEmbedder, ModelSpec};
 use parking_lot::Mutex;
@@ -1003,6 +1004,125 @@ impl IndexManager {
             vector_bytes,
             paused_on_battery: st.paused_on_battery,
         }
+    }
+
+    /// K5: read a cited slice of lines from an indexed document (uses the extracted-text cache for
+    /// PDF/Office documents so line numbers match search hits and work offline).
+    pub fn read_chunk(
+        &self,
+        path: &Path,
+        start_line: Option<u32>,
+        max_lines: usize,
+        anchor: Option<&str>,
+    ) -> Result<ChunkReadResult> {
+        let (info, rel) = self
+            .locate(path)
+            .ok_or_else(|| anyhow!("{} is not inside an indexed folder or drive", path.display()))?;
+        let (info, rec) = self
+            .current_record(&info.id, &rel)
+            .ok_or_else(|| anyhow!("{} is not in the index", path.display()))?;
+        if rec.is_dir {
+            bail!("{} is a directory, not a file", path.display());
+        }
+        let text = self
+            .document_text(&info, &rec)
+            .ok_or_else(|| anyhow!("cannot read text from {} (binary, oversized, or offline without cached text)", path.display()))?;
+        let lines: Vec<&str> = text.lines().collect();
+        let total_lines = lines.len() as u32;
+        let full_path = info.resolve_path(&rec.rel_path);
+        if total_lines == 0 {
+            return Ok(ChunkReadResult {
+                full_path,
+                rel_path: rec.rel_path,
+                line_start: 0,
+                line_end: 0,
+                total_lines: 0,
+                anchor: None,
+                has_more: false,
+                text: String::new(),
+            });
+        }
+
+        // Track rich-document anchors (`[Page N]`, `[Sheet: X]`, `[Slide N]`) and Markdown headings.
+        let md = is_markdown(&rec.rel_path);
+        let mut active_anchor: Option<String> = None;
+        let mut line_anchors: Vec<Option<String>> = Vec::with_capacity(lines.len());
+        let mut anchor_positions: Vec<(u32, String)> = Vec::new();
+        let mut fence: Option<&'static str> = None;
+        for (idx, line) in lines.iter().enumerate() {
+            let line_no = (idx + 1) as u32;
+            if let Some(a) = chunk::anchor_label(line) {
+                let s = a.to_string();
+                anchor_positions.push((line_no, s.clone()));
+                active_anchor = Some(s);
+            } else if md {
+                if let Some(m) = chunk::fence_marker(line) {
+                    if fence == Some(m) {
+                        fence = None;
+                    } else if fence.is_none() {
+                        fence = Some(m);
+                    }
+                } else if fence.is_none() {
+                    if let Some((_, h)) = chunk::heading(line) {
+                        if !h.is_empty() {
+                            let s = h.to_string();
+                            anchor_positions.push((line_no, s.clone()));
+                            active_anchor = Some(s);
+                        }
+                    }
+                }
+            }
+            line_anchors.push(active_anchor.clone());
+        }
+
+        let start = if let Some(want) = anchor.map(str::trim).filter(|a| !a.is_empty()) {
+            let want_clean = want.trim_start_matches('[').trim_end_matches(']').to_lowercase();
+            let found = anchor_positions
+                .iter()
+                .find(|(_, a)| a.to_lowercase() == want_clean)
+                .or_else(|| {
+                    anchor_positions
+                        .iter()
+                        .find(|(_, a)| a.to_lowercase().contains(&want_clean))
+                })
+                .map(|(ln, _)| *ln);
+            match found {
+                Some(ln) => ln,
+                None => {
+                    let sample: Vec<&str> =
+                        anchor_positions.iter().take(10).map(|(_, a)| a.as_str()).collect();
+                    if sample.is_empty() {
+                        bail!("anchor {want:?} not found (document has no headings or page/sheet anchors)");
+                    } else {
+                        bail!(
+                            "anchor {want:?} not found; available anchors include: {}",
+                            sample.join(", ")
+                        );
+                    }
+                }
+            }
+        } else {
+            start_line.unwrap_or(1).max(1)
+        };
+
+        if start > total_lines {
+            bail!("line {start} is past end of document ({total_lines} lines)");
+        }
+        let max_lines = if max_lines == 0 { 80 } else { max_lines.min(400) };
+        let start_idx = (start - 1) as usize;
+        let end_idx = (start_idx + max_lines).min(lines.len());
+        let line_end = end_idx as u32;
+        let anchor_at_start = line_anchors[start_idx].clone();
+        Ok(ChunkReadResult {
+            full_path,
+            rel_path: rec.rel_path,
+            line_start: start,
+            line_end,
+            total_lines,
+            anchor: anchor_at_start,
+            has_more: end_idx < lines.len(),
+            text: lines[start_idx..end_idx].join("\n"),
+        })
     }
 }
 

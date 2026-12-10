@@ -180,11 +180,18 @@ MyMagni grows from machine-wide search into a **local knowledge engine**: it ind
 - **MyMD:** **Related** sidebar tab (shown when `magnid` speaks proto ≥ 4), displaying semantic + link neighbours with reason/similarity badges, passage anchors/snippets, and click-to-jump.
 - **Measured (release, Windows 11):** real e5-small INT8 hybrid query ~6–7 ms end-to-end over the named pipe (~5 ms per text embed); `magni.exe` 9.13 MB, `magnid.exe` 9.29 MB.
 
-## K5 — MCP Server · S
+## K5 — MCP Server · S — ✅ implemented (branch `k5-mcp-server`)
 
 - `magni mcp` stdio server proxying to `magnid`.
 - Read-only tools: `search`, `read_chunk`, `backlinks`, `related`, `tags`.
 - Only explicitly exposed collections are visible; all results cite path + line/page.
+
+**Shipped**
+
+- **Protocol v5 (`magni-ipc` / `magnid`):** adds `IpcRequest::ReadChunk { path, start_line, max_lines, anchor }` → `IpcResponse::Chunk(ChunkReadResult)` backed by `IndexManager::read_chunk`, which uses the zstd extracted-text cache for PDF/Office docs (works offline, matches search line numbers) and jumps to `[Page N]` / `[Sheet: X]` / `[Slide N]` anchors or Markdown headings (ignoring headings inside code fences). `magni-proto` v4 (MyMD) remains compatible without changes.
+- **Explicit allowlist (`<data>/mcp.json`):** `magni mcp expose <PATH>`, `magni mcp unexpose <PATH>`, `magni mcp status [--json]`, plus per-session `--expose <PATH>` on `magni mcp [serve]`. Enforces canonical/lexical path normalization, rejects `..` traversal and prefix-collision paths (`notes2` vs `notes`), prunes nested duplicate roots, fails closed when empty, and filters both inputs and outputs across every tool.
+- **Stdio JSON-RPC 2.0 MCP server (`crates/magni-cli/src/mcp.rs`, zero extra dependencies):** negotiates protocol `2025-03-26` / `2024-11-05`, marks all 5 tools with MCP read-only annotations (`readOnlyHint: true`), proxies to `magnid` (standalone fallback when no daemon or `--standalone`), and attaches explicit `citation` strings (`path:Lstart-Lend` or `path (Anchor, Lstart-Lend)`) to every result.
+- **Verified:** unit tests for `McpScope`, `McpConfig`, `IndexManager::read_chunk`, and all 5 tools (including negative leak tests against an indexed-but-unexposed vault), plus a live end-to-end stdio JSON-RPC 2.0 run against `magnid` v5 with `multilingual-e5-small`.
 
 ## K6 — Ask with Citations (optional) · M
 

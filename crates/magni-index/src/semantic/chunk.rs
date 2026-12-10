@@ -54,7 +54,7 @@ fn is_cjk(c: char) -> bool {
 }
 
 /// `[Page 3]` → `Page 3`; `[Sheet: Q1]` → `Sheet: Q1`; `[Slide 2 Notes]` → `Slide 2 Notes`.
-fn anchor_label(line: &str) -> Option<&str> {
+pub(crate) fn anchor_label(line: &str) -> Option<&str> {
     let inner = line.trim().strip_prefix('[')?.strip_suffix(']')?;
     let ok = inner.strip_prefix("Page ").is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty())
         || inner.strip_prefix("Sheet: ").is_some_and(|n| !n.is_empty())
@@ -66,7 +66,7 @@ fn anchor_label(line: &str) -> Option<&str> {
 }
 
 /// `## Title` → (2, "Title").
-fn heading(line: &str) -> Option<(usize, &str)> {
+pub(crate) fn heading(line: &str) -> Option<(usize, &str)> {
     let t = line.trim_start();
     if line.len() - t.len() > 3 {
         return None;
@@ -83,7 +83,7 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     Some((level, text))
 }
 
-fn fence_marker(line: &str) -> Option<&'static str> {
+pub(crate) fn fence_marker(line: &str) -> Option<&'static str> {
     let t = line.trim_start();
     if t.starts_with("```") {
         Some("```")

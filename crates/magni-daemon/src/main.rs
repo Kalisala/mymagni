@@ -754,6 +754,19 @@ async fn handle_request(state: Arc<DaemonState>, req: IpcRequest) -> IpcResponse
                 IpcResponse::Ack { message: "downloading the semantic model".into() }
             }
         }
+        IpcRequest::ReadChunk {
+            path,
+            start_line,
+            max_lines,
+            anchor,
+        } => {
+            blocking(state, move |s| {
+                s.index
+                    .read_chunk(&path, start_line, max_lines, anchor.as_deref())
+                    .map(IpcResponse::Chunk)
+            })
+            .await
+        }
         IpcRequest::Shutdown => {
             state.shutdown_flag.store(true, Ordering::SeqCst);
             state.shutdown_notify.notify_waiters();

@@ -2,9 +2,9 @@ pub mod usn;
 
 use anyhow::{Context, Result, bail};
 use magni_core::{
-    BacklinksResponse, CollectionInfo, FileAnnotations, Highlight, HighlightInput, ImportMode,
-    ImportStats, LinkCompletion, LinkTarget, OutlinksResponse, Query, RelatedResponse, SavedSearch,
-    SearchResponse, SemanticStatus, TagCount, VolumeId, VolumeInfo,
+    BacklinksResponse, ChunkReadResult, CollectionInfo, FileAnnotations, Highlight, HighlightInput,
+    ImportMode, ImportStats, LinkCompletion, LinkTarget, OutlinksResponse, Query, RelatedResponse,
+    SavedSearch, SearchResponse, SemanticStatus, TagCount, VolumeId, VolumeInfo,
 };
 use magni_index::{ContentBatchStats, IndexStatus, LinkBatchStats};
 use serde::{Deserialize, Serialize};
@@ -16,8 +16,9 @@ const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// IPC protocol version. Bump when requests/responses change incompatibly.
 /// v1: original search/index protocol. v2: `Hello` handshake + K1 link-graph requests.
 /// v3: K3 sidecar annotations. v4: K4 semantic search (`Related`, `SemanticStatus`, ...).
-/// Shared with the vendored client crate `magni-proto`.
-pub const PROTO_VERSION: u32 = magni_proto::PROTO_VERSION;
+/// v5: K5 `ReadChunk` (cited document reading for `magni mcp`).
+/// Client apps (`magni-proto` v4, e.g. MyMD) stay compatible since v5 is strictly additive.
+pub const PROTO_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
@@ -87,6 +88,15 @@ pub enum IpcRequest {
     SetSemanticRoot { path: PathBuf, enabled: bool },
     /// Download the model and ONNX Runtime now (no-op if present).
     SemanticSetup,
+
+    /// K5: read a cited slice of lines from an indexed document (uses extracted-text cache for
+    /// PDF/Office documents).
+    ReadChunk {
+        path: PathBuf,
+        start_line: Option<u32>,
+        max_lines: usize,
+        anchor: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +149,7 @@ pub enum IpcResponse {
 
     Related(RelatedResponse),
     SemanticStatus(SemanticStatus),
+    Chunk(ChunkReadResult),
 }
 
 pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<()>

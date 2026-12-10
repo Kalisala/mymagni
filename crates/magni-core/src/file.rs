@@ -81,3 +81,20 @@ pub struct SearchResponse {
     pub elapsed_us: u64,
     pub offline_volumes_searched: usize,
 }
+
+/// K5: a cited line range read from an indexed document (plain text or cached rich-doc extraction).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkReadResult {
+    pub full_path: String,
+    pub rel_path: String,
+    /// 1-based inclusive first line returned (0 if the document is empty).
+    pub line_start: u32,
+    /// 1-based inclusive last line returned (0 if the document is empty).
+    pub line_end: u32,
+    pub total_lines: u32,
+    /// Nearest preceding `[Page N]`, `[Sheet: X]`, `[Slide N]` or Markdown heading anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    pub has_more: bool,
+    pub text: String,
+}

@@ -1360,4 +1360,50 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn read_chunk_resolves_headings_page_anchors_and_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("docs");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let md = root.join("guide.md");
+        std::fs::write(
+            &md,
+            "# Intro\nLine two\n```md\n# FakeHeadingInFence\n```\n## Real Section\nBody line A\nBody line B\n",
+        )
+        .unwrap();
+        let txt = root.join("pages.txt");
+        std::fs::write(&txt, "[Page 1]\nFirst page\n[Page 2]\nSecond page\nMore on page two\n")
+            .unwrap();
+
+        let mgr = IndexManager::new(data);
+        let vol = folder_volume(&root);
+        let mut records = Vec::new();
+        walk(&root, &root, &mut records);
+        mgr.upsert_volume_scan(vol, records, true).unwrap();
+
+        // Jump to real Markdown heading; fenced `# FakeHeadingInFence` is ignored.
+        let c = mgr.read_chunk(&md, None, 2, Some("Real Section")).unwrap();
+        assert_eq!((c.line_start, c.line_end, c.has_more), (6, 7, true));
+        assert_eq!(c.anchor.as_deref(), Some("Real Section"));
+        assert!(c.text.contains("Body line A"));
+        let err = mgr
+            .read_chunk(&md, None, 5, Some("FakeHeadingInFence"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("available anchors"), "{err}");
+
+        // Rich-doc style `[Page N]` anchor jump and line range bounds.
+        let p2 = mgr.read_chunk(&txt, None, 10, Some("Page 2")).unwrap();
+        assert_eq!((p2.line_start, p2.line_end, p2.has_more), (3, 5, false));
+        assert_eq!(p2.anchor.as_deref(), Some("Page 2"));
+        assert!(p2.text.contains("Second page"));
+
+        // Reading mid-section reports the nearest preceding anchor.
+        let mid = mgr.read_chunk(&txt, Some(5), 5, None).unwrap();
+        assert_eq!(mid.anchor.as_deref(), Some("Page 2"));
+        assert!(mgr.read_chunk(&txt, Some(99), 5, None).is_err());
+    }
 }

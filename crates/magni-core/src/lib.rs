@@ -19,7 +19,7 @@ pub use links::{
     Backlink, BacklinksResponse, CollectionInfo, CollectionKind, LinkCompletion, LinkKind, LinkTarget,
     NoteLink, OutLink, OutlinksResponse, TagCount,
 };
-pub use file::{ContextHunk, ContextLine, FileRecord, SearchHit, SearchResponse};
+pub use file::{ChunkReadResult, ContextHunk, ContextLine, FileRecord, SearchHit, SearchResponse};
 pub use query::{
     FileCategory, OnlineFilter, Query, QueryMode, SizeConstraint, SortOrder, TypeFilter,
 };
