@@ -3580,6 +3580,7 @@ dependencies = [
  "clap",
  "embed-resource",
  "gpui",
+ "magni-ask",
  "magni-core",
  "magni-fs",
  "magni-index",
@@ -3597,11 +3598,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "magni-ask"
+version = "0.1.4"
+dependencies = [
+ "anyhow",
+ "magni-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "magni-cli"
 version = "0.1.4"
 dependencies = [
  "anyhow",
  "clap",
+ "magni-ask",
  "magni-core",
  "magni-fs",
  "magni-index",

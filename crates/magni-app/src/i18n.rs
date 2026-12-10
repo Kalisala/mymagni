@@ -568,6 +568,13 @@ impl Locale {
             Self::ZhTw => format!("語意搜尋：{err}"),
         }
     }
+
+    pub fn ask_sources_header(self, total: usize, cited: usize, model: &str, ms: u64) -> String {
+        match self {
+            Self::En => format!("Sources ({cited}/{total} cited · {model} · {ms} ms)"),
+            Self::ZhTw => format!("引用來源（已引用 {cited}/{total} · {model} · {ms} ms）"),
+        }
+    }
 }
 
 impl FromStr for Locale {
@@ -738,6 +745,18 @@ pub struct Strings {
     pub tray_sync_all: &'static str,
     pub tray_about: &'static str,
     pub tray_quit: &'static str,
+
+    // K6 Ask with Citations modal
+    pub btn_ask: &'static str,
+    pub ask_title: &'static str,
+    pub ask_placeholder: &'static str,
+    pub ask_submit: &'static str,
+    pub ask_thinking: &'static str,
+    pub ask_copy_answer: &'static str,
+    pub ask_toast_copied: &'static str,
+    pub ask_cited_badge: &'static str,
+    pub ask_empty_hint: &'static str,
+    pub ask_config_hint: &'static str,
 }
 
 pub const EN: Strings = Strings {
@@ -884,6 +903,17 @@ pub const EN: Strings = Strings {
     tray_sync_all: "Sync All Folders Now",
     tray_about: "About MyMagni",
     tray_quit: "Quit MyMagni",
+
+    btn_ask: "Ask",
+    ask_title: "Ask with Citations",
+    ask_placeholder: "Ask a question about your indexed notes and documents…",
+    ask_submit: "Ask",
+    ask_thinking: "Retrieving chunks & asking model…",
+    ask_copy_answer: "Copy answer",
+    ask_toast_copied: "Copied answer to clipboard",
+    ask_cited_badge: "Cited",
+    ask_empty_hint: "Press Enter to answer using retrieved passages with inline [1], [2] citations. Click any source to open it at the cited line.",
+    ask_config_hint: "Customize model/URL via `magni ask config` or env vars (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `MAGNI_ASK_*`).",
 };
 
 pub const ZH_TW: Strings = Strings {
@@ -1030,6 +1060,17 @@ pub const ZH_TW: Strings = Strings {
     tray_sync_all: "立即同步所有資料夾",
     tray_about: "關於 MyMagni",
     tray_quit: "結束 MyMagni",
+
+    btn_ask: "問答",
+    ask_title: "引文問答",
+    ask_placeholder: "輸入關於已索引筆記與文件的問題…",
+    ask_submit: "提問",
+    ask_thinking: "正在檢索段落並詢問模型…",
+    ask_copy_answer: "複製回答",
+    ask_toast_copied: "已複製回答至剪貼簿",
+    ask_cited_badge: "已引用",
+    ask_empty_hint: "按 Enter 依檢索段落作答並附上 [1]、[2] 行內引文。點擊任一來源即可跳至該行開啟。",
+    ask_config_hint: "可使用 `magni ask config` 或環境變數（`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`MAGNI_ASK_*`）自訂模型與端點。",
 };
 
 #[cfg(test)]

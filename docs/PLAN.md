@@ -193,9 +193,19 @@ MyMagni grows from machine-wide search into a **local knowledge engine**: it ind
 - **Stdio JSON-RPC 2.0 MCP server (`crates/magni-cli/src/mcp.rs`, zero extra dependencies):** negotiates protocol `2025-03-26` / `2024-11-05`, marks all 5 tools with MCP read-only annotations (`readOnlyHint: true`), proxies to `magnid` (standalone fallback when no daemon or `--standalone`), and attaches explicit `citation` strings (`path:Lstart-Lend` or `path (Anchor, Lstart-Lend)`) to every result.
 - **Verified:** unit tests for `McpScope`, `McpConfig`, `IndexManager::read_chunk`, and all 5 tools (including negative leak tests against an indexed-but-unexposed vault), plus a live end-to-end stdio JSON-RPC 2.0 run against `magnid` v5 with `multilingual-e5-small`.
 
-## K6 — Ask with Citations (optional) · M
+## K6 — Ask with Citations (optional) · M — ✅ implemented (branch `k6-ask-citations`)
 
 - Q&A over retrieved chunks from K4, with BYO API key or a local model; every answer cites its source chunks.
+
+**Shipped**
+
+- **`magni-ask` crate (zero new dependencies, reuses workspace `ureq` + OS SChannel TLS):**
+  - `AskConfig` (`<data>/ask.json` + `MAGNI_ASK_*` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` env vars) with one-command presets for `ollama`, `lmstudio`, `openai`, and `anthropic`. Raw keys are masked in every status output; local loopback endpoints need no API key.
+  - `HttpLlmClient` supporting both OpenAI-compatible (`/v1/chat/completions` — OpenAI, Ollama, LM Studio, llama.cpp, OpenRouter, Groq, DeepSeek) and native Anthropic Messages API (`/v1/messages`).
+  - Grounded retrieval & citation pipeline: queries `QueryMode::Hybrid`, expands top-K hits into cited excerpts via `ReadChunk` (with heading / `[Page N]` / `[Sheet: X]` / `[Slide N]` anchors and hunk fallback), prompts for strict inline `[1]`/`[2]` citations matching the question's language, and extracts verified cited source indices.
+- **CLI:** `magni ask "<question>" [--scope <DIR>] [--top-k N] [--provider ...] [--endpoint ...] [--model ...] [--sources-only] [--json]` and `magni ask config [--preset ollama|lmstudio|openai|anthropic] ...`.
+- **MyMagni app:** **Ask** button in the top bar opening the **Ask with Citations** modal (`en` + `zh-TW`), with IME-aware question input, one-click provider presets (`Ollama`, `LM Studio`, `OpenAI`, `Anthropic`), answer copy button, and clickable source cards that jump straight to the cited line (in MyMD for Markdown or OS default for PDF/Office).
+- **Verified:** unit tests (including real loopback OpenAI-compatible and Anthropic HTTP servers), live end-to-end `magni ask` against `magnid` v5 + `multilingual-e5-small` + local mock OpenAI server, and visual GUI check of the Ask modal.
 
 ## Cross-Cutting
 

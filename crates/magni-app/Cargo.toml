@@ -13,6 +13,7 @@ anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 gpui.workspace = true
+magni-ask = { path = "../magni-ask" }
 magni-core = { path = "../magni-core" }
 magni-fs = { path = "../magni-fs" }
 magni-index = { path = "../magni-index" }

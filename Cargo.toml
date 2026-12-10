@@ -5,6 +5,7 @@ members = [
     "crates/magni-proto",
     "crates/magni-annot",
     "crates/magni-embed",
+    "crates/magni-ask",
     "crates/magni-extract",
     "crates/magni-fs",
     "crates/magni-index",
@@ -44,6 +45,7 @@ thiserror = "2.0"
 tokio = { version = "1.44", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 windows-sys = { version = "0.59", features = [

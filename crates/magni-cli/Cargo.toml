@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+magni-ask = { path = "../magni-ask" }
 magni-core = { path = "../magni-core" }
 magni-fs = { path = "../magni-fs" }
 magni-index = { path = "../magni-index" }

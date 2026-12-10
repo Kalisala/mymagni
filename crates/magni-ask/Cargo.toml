@@ -1,0 +1,15 @@
+[package]
+name = "magni-ask"
+version.workspace = true
+edition.workspace = true
+description = "K6 Ask with Citations: grounded Q&A over retrieved K4/K5 chunks using a BYO API key or local LLM."
+
+[dependencies]
+anyhow.workspace = true
+magni-core = { path = "../magni-core" }
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

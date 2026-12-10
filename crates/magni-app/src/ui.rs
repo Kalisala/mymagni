@@ -209,6 +209,7 @@ pub struct MagniAppView {
     query: TextField,
     tag_input: TextField,
     note_input: TextField,
+    ask_input: TextField,
     active_input: InputTarget,
     // K3 annotations of the selected file
     annotations: Option<FileAnnotations>,
@@ -256,6 +257,13 @@ pub struct MagniAppView {
     about_tab: AboutTab,
     tpn_lines: Arc<Vec<String>>,
     tpn_scroll: UniformListScrollHandle,
+    // K6 Ask with Citations modal
+    show_ask_modal: bool,
+    ask_loading: bool,
+    last_ask_gen: u64,
+    ask_config: magni_ask::AskConfig,
+    ask_result: Option<magni_ask::AskResult>,
+    ask_error: Option<String>,
 }
 
 impl MagniAppView {
@@ -289,6 +297,7 @@ impl MagniAppView {
                 .collect(),
         );
 
+        let ask_config = magni_ask::AskConfig::load_effective(&data_dir);
         let mut view = Self {
             focus_handle,
             data_dir,
@@ -303,6 +312,7 @@ impl MagniAppView {
             query: TextField::new(query_text),
             tag_input: TextField::default(),
             note_input: TextField::default(),
+            ask_input: TextField::default(),
             active_input: InputTarget::Query,
             annotations: None,
             editing_note: None,
@@ -345,6 +355,12 @@ impl MagniAppView {
             about_tab: AboutTab::License,
             tpn_lines,
             tpn_scroll: UniformListScrollHandle::new(),
+            show_ask_modal: false,
+            ask_loading: false,
+            last_ask_gen: 0,
+            ask_config,
+            ask_result: None,
+            ask_error: None,
         };
 
         if !view.query.text.is_empty() {
@@ -436,6 +452,7 @@ impl MagniAppView {
 
     fn open_about_modal(&mut self, cx: &mut Context<Self>) {
         self.open_dropdown = None;
+        self.show_ask_modal = false;
         self.show_about_modal = true;
         cx.notify();
     }
@@ -447,8 +464,50 @@ impl MagniAppView {
         }
     }
 
+    fn open_ask_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dropdown = None;
+        self.show_about_modal = false;
+        self.ask_config = magni_ask::AskConfig::load_effective(&self.data_dir);
+        if self.ask_input.text.trim().is_empty() && !self.query.text.trim().is_empty() {
+            self.ask_input.set_text(self.query.text.trim().to_string());
+        }
+        self.show_ask_modal = true;
+        self.focus_input(InputTarget::Ask, window);
+        cx.notify();
+    }
+
+    fn close_ask_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_ask_modal {
+            self.show_ask_modal = false;
+            self.focus_input(InputTarget::Query, window);
+            cx.notify();
+        }
+    }
+
+    fn apply_ask_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
+        if let Ok(mut cfg) = magni_ask::AskConfig::preset(preset) {
+            cfg.apply_env_overrides();
+            let _ = cfg.save(&self.data_dir);
+            self.ask_config = cfg;
+            self.ask_error = None;
+            cx.notify();
+        }
+    }
+
+    fn submit_ask(&mut self, cx: &mut Context<Self>) {
+        let q = self.ask_input.text.trim().to_string();
+        if q.is_empty() || self.ask_loading {
+            return;
+        }
+        self.ask_config = magni_ask::AskConfig::load_effective(&self.data_dir);
+        self.ask_loading = true;
+        self.ask_error = None;
+        self.last_ask_gen = self.backend.ask(q, self.ask_config.clone());
+        cx.notify();
+    }
+
     fn is_animating(&self) -> bool {
-        self.is_searching || self.indexing_progress.is_some()
+        self.is_searching || self.indexing_progress.is_some() || self.ask_loading
     }
 
     fn advance_spinner(&mut self, cx: &mut Context<Self>) {
@@ -471,6 +530,7 @@ impl MagniAppView {
             InputTarget::Query => &self.query,
             InputTarget::Tag => &self.tag_input,
             InputTarget::Note => &self.note_input,
+            InputTarget::Ask => &self.ask_input,
         }
     }
 
@@ -479,6 +539,7 @@ impl MagniAppView {
             InputTarget::Query => &mut self.query,
             InputTarget::Tag => &mut self.tag_input,
             InputTarget::Note => &mut self.note_input,
+            InputTarget::Ask => &mut self.ask_input,
         }
     }
 
@@ -487,6 +548,7 @@ impl MagniAppView {
             InputTarget::Query => self.placeholder_text(),
             InputTarget::Tag => self.locale.t().annot_tag_placeholder,
             InputTarget::Note => self.locale.t().annot_note_placeholder,
+            InputTarget::Ask => self.locale.t().ask_placeholder,
         }
     }
 
@@ -539,6 +601,18 @@ impl MagniAppView {
     ) {
         self.focus_input(InputTarget::Note, window);
         self.note_input
+            .mouse_down(event.position, event.click_count, event.modifiers.shift);
+        cx.notify();
+    }
+
+    fn on_ask_input_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_input(InputTarget::Ask, window);
+        self.ask_input
             .mouse_down(event.position, event.click_count, event.modifiers.shift);
         cx.notify();
     }
@@ -903,6 +977,22 @@ impl MagniAppView {
                 self.toast_msg = Some(self.locale.toast_semantic_failed(&err));
                 cx.notify();
             }
+            BackendEvent::AskResult { gen_id, result } => {
+                if gen_id < self.last_ask_gen {
+                    return;
+                }
+                self.ask_loading = false;
+                match result {
+                    Ok(res) => {
+                        self.ask_result = Some(res);
+                        self.ask_error = None;
+                    }
+                    Err(err) => {
+                        self.ask_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -1220,6 +1310,7 @@ impl MagniAppView {
                 self.cycle_mode(cx);
             }
             "enter" if target == InputTarget::Tag => self.commit_tag_input(cx),
+            "enter" if target == InputTarget::Ask => self.submit_ask(cx),
             "enter" if target == InputTarget::Note => {
                 if shift {
                     self.note_input.replace_text_in_range(None, "↵");
@@ -1240,9 +1331,12 @@ impl MagniAppView {
                     }
                 }
             }
+            "escape" if target == InputTarget::Ask => self.close_ask_modal(window, cx),
             "escape" if aux => self.cancel_aux_input(window, cx),
             "escape" => {
-                if self.show_about_modal {
+                if self.show_ask_modal {
+                    self.close_ask_modal(window, cx);
+                } else if self.show_about_modal {
                     self.close_about_modal(cx);
                 } else if self.open_dropdown.is_some() {
                     self.close_dropdown(cx);
@@ -1567,6 +1661,44 @@ impl MagniAppView {
                         p.accent_emerald,
                         cx,
                     )),
+            )
+            // K6 Ask with Citations button
+            .child(
+                div()
+                    .id("btn-ask-modal")
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if self.show_ask_modal {
+                        rgb(p.bg_accent_blue_tint)
+                    } else {
+                        rgb(p.bg_input)
+                    })
+                    .border_1()
+                    .border_color(if self.show_ask_modal {
+                        rgb(p.accent_blue)
+                    } else {
+                        rgb(p.border_subtle)
+                    })
+                    .hover(move |st| st.border_color(rgb(p.accent_blue)))
+                    .text_xs()
+                    .text_color(if self.show_ask_modal {
+                        rgb(p.text_primary)
+                    } else {
+                        rgb(p.text_secondary)
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_ask_modal(window, cx);
+                    }))
+                    .child(s.btn_ask),
             )
             // Collapsible Filters toggle pill with active count badge
             .child(
@@ -2135,6 +2267,494 @@ impl MagniAppView {
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.close_about_modal(cx);
+                                        }))
+                                        .child(s.close),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    fn render_ask_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let loc = self.locale;
+        let s = loc.t();
+        let cfg = &self.ask_config;
+        let ep_lower = cfg.endpoint.to_ascii_lowercase();
+        let active_preset = if cfg.provider == magni_ask::ProviderKind::Anthropic {
+            "anthropic"
+        } else if ep_lower.contains("11434") {
+            "ollama"
+        } else if ep_lower.contains("1234") {
+            "lmstudio"
+        } else if ep_lower.contains("openai.com") {
+            "openai"
+        } else {
+            ""
+        };
+        let config_summary = format!(
+            "{} · {} · {}",
+            cfg.model,
+            cfg.endpoint,
+            cfg.api_key_status()
+        );
+
+        let preset_btn = |id: &'static str, label: &'static str, key: &'static str, cx: &mut Context<Self>| {
+            let active = active_preset == key;
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(if active {
+                    rgb(p.bg_accent_blue_tint)
+                } else {
+                    rgb(p.bg_input)
+                })
+                .border_1()
+                .border_color(if active {
+                    rgb(p.accent_blue)
+                } else {
+                    rgb(p.border_subtle)
+                })
+                .hover(move |st| st.border_color(rgb(p.accent_blue)))
+                .text_xs()
+                .text_color(if active {
+                    rgb(p.text_primary)
+                } else {
+                    rgb(p.text_secondary)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply_ask_preset(key, cx);
+                }))
+                .child(label)
+        };
+
+        let answer_text_for_copy = self.ask_result.as_ref().map(|r| r.answer.clone());
+
+        let body_el: AnyElement = if self.ask_loading {
+            div()
+                .py_8()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_sm()
+                .text_color(rgb(p.text_secondary))
+                .child(
+                    svg()
+                        .path("icons/spinner.svg")
+                        .size(px(16.0))
+                        .text_color(rgb(p.accent_amber))
+                        .with_transformation(Transformation::rotate(percentage(
+                            self.spinner_phase,
+                        ))),
+                )
+                .child(s.ask_thinking)
+                .into_any_element()
+        } else if let Some(err) = &self.ask_error {
+            div()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(p.bg_danger_tint))
+                .border_1()
+                .border_color(rgb(p.border_danger))
+                .text_xs()
+                .text_color(rgb(p.text_danger))
+                .child(err.clone())
+                .into_any_element()
+        } else if let Some(res) = &self.ask_result {
+            let mut src_rows: Vec<AnyElement> = Vec::with_capacity(res.sources.len());
+            for src in &res.sources {
+                let cited = res.cited_indices.contains(&src.index);
+                let open_path = src.full_path.clone();
+                let open_line = (src.line_start > 0).then_some(src.line_start as u64);
+                let loc_label = {
+                    let lines = if src.line_end > src.line_start {
+                        format!("L{}-{}", src.line_start, src.line_end)
+                    } else if src.line_start > 0 {
+                        format!("L{}", src.line_start)
+                    } else {
+                        String::new()
+                    };
+                    match (src.anchor.as_deref().filter(|a| !a.is_empty()), lines.is_empty()) {
+                        (Some(a), false) => format!("{a} · {lines}"),
+                        (Some(a), true) => a.to_string(),
+                        (None, false) => lines,
+                        (None, true) => String::new(),
+                    }
+                };
+                let preview_line = src
+                    .excerpt
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_default();
+                src_rows.push(
+                    div()
+                        .id(("ask-src", src.index))
+                        .px_2p5()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(p.bg_window))
+                        .border_1()
+                        .border_color(if cited {
+                            rgb(p.accent_amber)
+                        } else {
+                            rgb(p.border_subtle)
+                        })
+                        .hover(move |st| st.border_color(rgb(p.accent_blue)))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .on_click(move |_, _, _| {
+                            open_hit_path(&open_path, open_line);
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(if cited {
+                                                    rgb(p.bg_accent_amber_tint)
+                                                } else {
+                                                    rgb(p.bg_meta_pill)
+                                                })
+                                                .text_xs()
+                                                .text_color(if cited {
+                                                    rgb(p.accent_amber)
+                                                } else {
+                                                    rgb(p.text_secondary)
+                                                })
+                                                .child(format!("[{}]", src.index)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(rgb(p.text_primary))
+                                                .child(src.file_name.clone()),
+                                        )
+                                        .when(!loc_label.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(rgb(p.bg_meta_pill))
+                                                    .text_xs()
+                                                    .text_color(rgb(p.text_secondary))
+                                                    .child(loc_label),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(rgb(p.text_muted))
+                                                .truncate()
+                                                .child(src.rel_path.clone()),
+                                        ),
+                                )
+                                .when(cited, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(rgb(p.accent_amber))
+                                            .child(s.ask_cited_badge),
+                                    )
+                                }),
+                        )
+                        .when(!preview_line.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.text_muted))
+                                    .truncate()
+                                    .child(preview_line),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(p.bg_window))
+                        .border_1()
+                        .border_color(rgb(p.border_subtle))
+                        .text_sm()
+                        .line_height(px(21.0))
+                        .text_color(rgb(p.text_primary))
+                        .child(res.answer.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(p.text_secondary))
+                                .child(loc.ask_sources_header(
+                                    res.sources.len(),
+                                    res.cited_indices.len(),
+                                    &res.model,
+                                    res.elapsed_ms,
+                                )),
+                        )
+                        .children(src_rows),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .py_6()
+                .px_2()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .text_xs()
+                .text_color(rgb(p.text_muted))
+                .child(s.ask_empty_hint)
+                .child(s.ask_config_hint)
+                .into_any_element()
+        };
+
+        deferred(
+            div()
+                .id("ask-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(p.bg_modal_backdrop))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_ask_modal(window, cx);
+                }))
+                .child(
+                    div()
+                        .id("ask-modal-card")
+                        .w(px(740.0))
+                        .max_h(px(640.0))
+                        .p_5()
+                        .rounded_lg()
+                        .bg(rgb(p.bg_panel))
+                        .border_1()
+                        .border_color(rgb(p.border_strong))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        // Header
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .text_color(rgb(p.text_primary))
+                                        .child(s.ask_title),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-ask-close-x")
+                                        .size(px(24.0))
+                                        .rounded_sm()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |st| st.bg(rgb(p.bg_hover)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_ask_modal(window, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/close.svg")
+                                                .size(px(14.0))
+                                                .text_color(rgb(p.text_secondary)),
+                                        ),
+                                ),
+                        )
+                        // Provider presets + active endpoint/model summary
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(preset_btn("ask-preset-ollama", "Ollama", "ollama", cx))
+                                        .child(preset_btn("ask-preset-lmstudio", "LM Studio", "lmstudio", cx))
+                                        .child(preset_btn("ask-preset-openai", "OpenAI", "openai", cx))
+                                        .child(preset_btn("ask-preset-anthropic", "Anthropic", "anthropic", cx)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_right()
+                                        .text_xs()
+                                        .text_color(rgb(p.text_muted))
+                                        .truncate()
+                                        .child(config_summary),
+                                ),
+                        )
+                        // Question input + submit button
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("ask-input-box")
+                                        .flex_1()
+                                        .h(px(36.0))
+                                        .px_3()
+                                        .rounded_md()
+                                        .bg(rgb(p.bg_input))
+                                        .border_1()
+                                        .border_color(if self.active_input == InputTarget::Ask {
+                                            rgb(p.accent_blue)
+                                        } else {
+                                            rgb(p.border_subtle)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .cursor(CursorStyle::IBeam)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(Self::on_ask_input_mouse_down),
+                                        )
+                                        .child(TextInputElement {
+                                            view: cx.entity().clone(),
+                                            target: InputTarget::Ask,
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-ask-submit")
+                                        .flex_shrink_0()
+                                        .h(px(36.0))
+                                        .px_4()
+                                        .rounded_md()
+                                        .bg(rgb(p.accent_blue))
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .text_color(rgb(p.text_on_accent))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_ask(cx);
+                                        }))
+                                        .child(s.ask_submit),
+                                ),
+                        )
+                        // Scrollable answer + cited sources
+                        .child(
+                            div()
+                                .id("ask-modal-scroll")
+                                .flex_1()
+                                .min_h(px(140.0))
+                                .max_h(px(410.0))
+                                .overflow_y_scroll()
+                                .child(body_el),
+                        )
+                        // Footer
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div().when_some(answer_text_for_copy, |el, txt| {
+                                        el.child(
+                                            div()
+                                                .id("btn-ask-copy")
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(rgb(p.bg_input))
+                                                .border_1()
+                                                .border_color(rgb(p.border_subtle))
+                                                .hover(move |st| {
+                                                    st.border_color(rgb(p.accent_blue))
+                                                })
+                                                .text_xs()
+                                                .text_color(rgb(p.text_primary))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(txt.clone()),
+                                                    );
+                                                    this.toast_msg = Some(
+                                                        this.locale.t().ask_toast_copied.into(),
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child(s.ask_copy_answer),
+                                        )
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-ask-close")
+                                        .px_3p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(p.bg_input))
+                                        .border_1()
+                                        .border_color(rgb(p.border_subtle))
+                                        .hover(move |st| st.border_color(rgb(p.accent_blue)))
+                                        .text_xs()
+                                        .text_color(rgb(p.text_primary))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_ask_modal(window, cx);
                                         }))
                                         .child(s.close),
                                 ),
@@ -4110,6 +4730,7 @@ enum InputTarget {
     Query,
     Tag,
     Note,
+    Ask,
 }
 
 impl EntityInputHandler for MagniAppView {
@@ -4442,6 +5063,11 @@ impl Render for MagniAppView {
             .child(self.render_status_bar())
             .children(if self.show_about_modal {
                 Some(self.render_about_modal(cx))
+            } else {
+                None
+            })
+            .children(if self.show_ask_modal {
+                Some(self.render_ask_modal(cx))
             } else {
                 None
             })

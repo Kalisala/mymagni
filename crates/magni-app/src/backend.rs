@@ -140,6 +140,10 @@ pub enum BackendEvent {
     },
     SemanticStatus(SemanticStatus),
     SemanticError(String),
+    AskResult {
+        gen_id: u64,
+        result: Result<magni_ask::AskResult, String>,
+    },
 }
 
 struct StandaloneRuntime {
@@ -312,11 +316,14 @@ fn get_or_init_standalone(
 /// - Lane 1 (`magni-ui-query`): dedicated sub-5ms Search / Preview / Status thread (NEVER blocked by indexing!)
 /// - Lane 2 (`magni-ui-indexer`): background lock-free indexing & delta sync thread
 pub struct SearchBackend {
+    config: MagniConfig,
+    evt_tx: Sender<BackendEvent>,
     query_tx: Sender<QueryCmd>,
     indexer_tx: Sender<IndexerCmd>,
     shared_standalone: SharedStandalone,
     latest_search_gen: Arc<AtomicU64>,
     latest_preview_gen: Arc<AtomicU64>,
+    latest_ask_gen: Arc<AtomicU64>,
 }
 
 impl SearchBackend {
@@ -327,7 +334,10 @@ impl SearchBackend {
 
         let latest_search_gen = Arc::new(AtomicU64::new(0));
         let latest_preview_gen = Arc::new(AtomicU64::new(0));
+        let latest_ask_gen = Arc::new(AtomicU64::new(0));
         let shared_standalone: SharedStandalone = Arc::new(Mutex::new(None));
+        let config_for_self = config.clone();
+        let evt_for_self = evt_tx.clone();
 
         // Lane 1: Fast Query / Preview thread (NEVER blocks on indexing!)
         {
@@ -531,11 +541,14 @@ impl SearchBackend {
 
         (
             Self {
+                config: config_for_self,
+                evt_tx: evt_for_self,
                 query_tx,
                 indexer_tx,
                 shared_standalone,
                 latest_search_gen,
                 latest_preview_gen,
+                latest_ask_gen,
             },
             evt_rx,
         )
@@ -597,6 +610,27 @@ impl SearchBackend {
 
     pub fn semantic_setup(&self) {
         let _ = self.indexer_tx.send(IndexerCmd::SemanticSetup);
+    }
+
+    /// K6: run grounded Q&A on a dedicated thread so neither search nor indexing ever blocks.
+    pub fn ask(&self, question: String, ask_cfg: magni_ask::AskConfig) -> u64 {
+        let gen_id = self.latest_ask_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let cfg = self.config.clone();
+        let shared = Arc::clone(&self.shared_standalone);
+        let evt = self.evt_tx.clone();
+        let latest = Arc::clone(&self.latest_ask_gen);
+        let _ = std::thread::Builder::new()
+            .name("magni-ui-ask".into())
+            .spawn(move || {
+                let res = run_ask(&cfg, &shared, &evt, &question, ask_cfg);
+                if gen_id >= latest.load(Ordering::Acquire) {
+                    let _ = evt.send(BackendEvent::AskResult {
+                        gen_id,
+                        result: res.map_err(|e| format!("{e:#}")),
+                    });
+                }
+            });
+        gen_id
     }
 }
 
@@ -776,6 +810,61 @@ fn run_semantic_setup(
         .map_err(|e| format!("{e:#}"));
     let _ = evt_tx.send(BackendEvent::SemanticStatus(st.mgr.semantic_status()));
     res
+}
+
+fn run_ask(
+    config: &MagniConfig,
+    shared: &SharedStandalone,
+    evt_tx: &Sender<BackendEvent>,
+    question: &str,
+    ask_cfg: magni_ask::AskConfig,
+) -> anyhow::Result<magni_ask::AskResult> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let k = ask_cfg.top_k.clamp(1, 20);
+    let mut query = Query::parse_with_mode(question, magni_core::QueryMode::Hybrid);
+    query.limit = (k * 4).max(30);
+    query.before_context = 2;
+    query.after_context = 2;
+    let (_, resp) = run_search(&rt, config, shared, evt_tx, &query);
+
+    let daemon_has_read_chunk = {
+        let hello = IpcRequest::Hello {
+            client: "mymagni-app".into(),
+            proto_version: magni_ipc::PROTO_VERSION,
+        };
+        matches!(
+            rt.block_on(send_request(&config.pipe_name, &hello)),
+            Ok(IpcResponse::Hello { proto_version, .. }) if proto_version >= 5
+        )
+    };
+
+    let sources = magni_ask::build_sources(
+        &resp.hits,
+        k,
+        ask_cfg.max_chunk_lines,
+        |path, start_line, max_lines| {
+            if daemon_has_read_chunk {
+                let req = IpcRequest::ReadChunk {
+                    path: path.to_path_buf(),
+                    start_line: Some(start_line),
+                    max_lines,
+                    anchor: None,
+                };
+                if let Ok(IpcResponse::Chunk(c)) =
+                    rt.block_on(send_request(&config.pipe_name, &req))
+                {
+                    return Ok(c);
+                }
+            }
+            let st = get_or_init_standalone(shared, config, evt_tx);
+            st.mgr.read_chunk(path, Some(start_line), max_lines, None)
+        },
+    );
+
+    let client = magni_ask::HttpLlmClient::new(ask_cfg);
+    magni_ask::ask_with_client(question, sources, &client)
 }
 
 fn drive_letter_of_path(path: &Path) -> Option<char> {

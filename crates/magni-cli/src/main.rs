@@ -256,6 +256,34 @@ enum Commands {
         action: Option<McpCommands>,
     },
 
+    /// Ask a question over retrieved K4 chunks with inline citations (BYO API key or local model).
+    Ask {
+        #[command(subcommand)]
+        action: Option<AskCommands>,
+        /// Question to answer (e.g. `magni ask "What drove Q3 revenue?"`).
+        question: Vec<String>,
+        /// Restrict retrieval to files inside this folder.
+        #[arg(long)]
+        scope: Option<PathBuf>,
+        /// Number of source chunks to pass to the model (default from config, 6).
+        #[arg(short = 'k', long)]
+        top_k: Option<usize>,
+        /// Override provider (`openai-compatible` or `anthropic`).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Override LLM base URL (e.g. `http://localhost:11434/v1`).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Override model name (e.g. `qwen2.5:7b`, `gpt-4o-mini`).
+        #[arg(short = 'm', long)]
+        model: Option<String>,
+        /// Retrieve and print cited source chunks without calling an LLM.
+        #[arg(long)]
+        sources_only: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Stop the running `magnid` daemon.
     Stop,
 
@@ -399,6 +427,42 @@ enum McpCommands {
     Expose { path: PathBuf },
     /// Remove a collection or folder from the MCP allowlist.
     Unexpose { path: PathBuf },
+}
+
+#[derive(Debug, Subcommand)]
+enum AskCommands {
+    /// View or update K6 LLM settings (`<data>/ask.json`).
+    Config {
+        /// Apply a named preset (`ollama`, `lmstudio`, `openai`, `anthropic`).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Provider kind (`openai-compatible` or `anthropic`).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Base URL (e.g. `http://localhost:11434/v1`, `https://api.openai.com/v1`).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Model name (e.g. `qwen2.5:7b`, `gpt-4o-mini`, `claude-sonnet-4-20250514`).
+        #[arg(long)]
+        model: Option<String>,
+        /// Environment variable holding the API key (preferred over storing raw keys).
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Store a raw API key in `<data>/ask.json` (prefer `--api-key-env`).
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Remove any stored raw API key from `<data>/ask.json`.
+        #[arg(long)]
+        clear_api_key: bool,
+        /// Default number of source chunks retrieved per question.
+        #[arg(long)]
+        top_k: Option<usize>,
+        /// Default maximum lines read per source chunk.
+        #[arg(long)]
+        max_lines: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1256,6 +1320,190 @@ async fn main() -> Result<()> {
                     println!("Removed from MCP: {}", abs.display());
                 } else {
                     println!("Was not exposed to MCP: {}", abs.display());
+                }
+            }
+        },
+
+        Commands::Ask {
+            action,
+            question,
+            scope,
+            top_k,
+            provider,
+            endpoint,
+            model,
+            sources_only,
+            json,
+        } => match action {
+            Some(AskCommands::Config {
+                preset,
+                provider,
+                endpoint,
+                model,
+                api_key_env,
+                api_key,
+                clear_api_key,
+                top_k,
+                max_lines,
+                json,
+            }) => {
+                let mut cfg = match preset.as_deref() {
+                    Some(p) => magni_ask::AskConfig::preset(p)?,
+                    None => magni_ask::AskConfig::load_effective(&config.data_dir),
+                };
+                let mut mutated = preset.is_some();
+                if let Some(p) = provider {
+                    cfg.provider = magni_ask::ProviderKind::parse(&p)?;
+                    mutated = true;
+                }
+                if let Some(ep) = endpoint {
+                    cfg.endpoint = ep;
+                    mutated = true;
+                }
+                if let Some(m) = model {
+                    cfg.model = m;
+                    mutated = true;
+                }
+                if let Some(var) = api_key_env {
+                    cfg.api_key_env = (!var.trim().is_empty()).then_some(var);
+                    mutated = true;
+                }
+                if let Some(k) = api_key {
+                    cfg.api_key = (!k.trim().is_empty()).then_some(k);
+                    mutated = true;
+                }
+                if clear_api_key {
+                    cfg.api_key = None;
+                    mutated = true;
+                }
+                if let Some(k) = top_k {
+                    cfg.top_k = k.clamp(1, 20);
+                    mutated = true;
+                }
+                if let Some(ml) = max_lines {
+                    cfg.max_chunk_lines = ml.clamp(5, 200);
+                    mutated = true;
+                }
+                if mutated {
+                    cfg.save(&config.data_dir)?;
+                }
+                if json {
+                    // Never emit raw API key even in --json output.
+                    let mut safe = cfg.clone();
+                    if safe.api_key.is_some() {
+                        safe.api_key = Some(magni_ask::mask_secret(
+                            safe.api_key.as_deref().unwrap_or(""),
+                        ));
+                    }
+                    println!("{}", serde_json::to_string_pretty(&safe)?);
+                } else {
+                    println!("provider:  {}", cfg.provider.as_str());
+                    println!("endpoint:  {}", cfg.endpoint);
+                    println!("model:     {}", cfg.model);
+                    println!("api_key:   {}", cfg.api_key_status());
+                    println!(
+                        "retrieval: top_k={}, max_chunk_lines={}",
+                        cfg.top_k, cfg.max_chunk_lines
+                    );
+                    println!("config:    {}", magni_ask::config_path(&config.data_dir).display());
+                }
+            }
+            None => {
+                let qtext = question.join(" ");
+                if qtext.trim().is_empty() {
+                    bail!(
+                        "provide a question (e.g. `magni ask \"What drove Q3 revenue?\"`) or run `magni ask config`"
+                    );
+                }
+                let mut ask_cfg = magni_ask::AskConfig::load_effective(&config.data_dir);
+                if let Some(p) = provider {
+                    ask_cfg.provider = magni_ask::ProviderKind::parse(&p)?;
+                }
+                if let Some(ep) = endpoint {
+                    ask_cfg.endpoint = ep;
+                }
+                if let Some(m) = model {
+                    ask_cfg.model = m;
+                }
+                let k = top_k.unwrap_or(ask_cfg.top_k).clamp(1, 20);
+
+                let mut query = Query::parse_with_mode(&qtext, QueryMode::Hybrid);
+                query.limit = (k * 4).max(30);
+                query.before_context = 2;
+                query.after_context = 2;
+                let resp = execute_query(&config, cli.standalone, &query).await?;
+
+                let scope_filter = scope.map(|p| mcp::McpScope::from_roots(vec![absolute(&p)]));
+                let hits: Vec<_> = resp
+                    .hits
+                    .into_iter()
+                    .filter(|h| {
+                        scope_filter
+                            .as_ref()
+                            .is_none_or(|sf| sf.is_exposed(std::path::Path::new(&h.full_path)))
+                    })
+                    .collect();
+
+                let rt_handle = tokio::runtime::Handle::current();
+                let sources = magni_ask::build_sources(
+                    &hits,
+                    k,
+                    ask_cfg.max_chunk_lines,
+                    |path, start_line, max_lines| {
+                        let req = IpcRequest::ReadChunk {
+                            path: path.to_path_buf(),
+                            start_line: Some(start_line),
+                            max_lines,
+                            anchor: None,
+                        };
+                        let r = tokio::task::block_in_place(|| {
+                            rt_handle.block_on(engine_request(&config, cli.standalone, req))
+                        })?;
+                        match r {
+                            IpcResponse::Chunk(c) => Ok(c),
+                            IpcResponse::Error { message } => bail!(message),
+                            other => bail!("unexpected response: {other:?}"),
+                        }
+                    },
+                );
+
+                if sources_only {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&sources)?);
+                    } else if sources.is_empty() {
+                        println!("No relevant indexed passages found.");
+                    } else {
+                        for s in &sources {
+                            let sim = s
+                                .similarity
+                                .map(|v| format!("  (similarity {:.2})", v))
+                                .unwrap_or_default();
+                            println!("[{}] {}{sim}", s.index, s.citation);
+                            for (i, line) in s.excerpt.lines().take(6).enumerate() {
+                                println!("  {:>4}: {line}", s.line_start + i as u32);
+                            }
+                            println!();
+                        }
+                    }
+                } else {
+                    let client = magni_ask::HttpLlmClient::new(ask_cfg);
+                    let result = tokio::task::block_in_place(|| {
+                        magni_ask::ask_with_client(&qtext, sources, &client)
+                    })?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&result)?);
+                    } else {
+                        println!("{}\n", result.answer);
+                        println!("Sources ({}, {} ms):", result.model, result.elapsed_ms);
+                        for s in &result.sources {
+                            let mark = if result.cited_indices.contains(&s.index) {
+                                "*"
+                            } else {
+                                " "
+                            };
+                            println!(" {mark}[{}] {}", s.index, s.citation);
+                        }
+                    }
                 }
             }
         },
