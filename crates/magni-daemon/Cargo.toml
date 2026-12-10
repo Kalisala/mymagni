@@ -17,3 +17,6 @@ magni-ipc = { path = "../magni-ipc" }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

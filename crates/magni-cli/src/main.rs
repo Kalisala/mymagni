@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use magni_core::{
     DriveKind, FileAnnotations, FileRecord, FilesystemKind, HighlightInput, IgnoreRules,
-    ImportMode, LinkTarget, MagniConfig, OnlineFilter, Query, QueryMode, SearchResponse, VolumeId,
+    ImportMode, LinkTarget, MagniConfig, OnlineFilter, Query, QueryMode, RelatedReason, SearchResponse, VolumeId,
     VolumeInfo,
 };
 use magni_fs::ntfs::{DEFAULT_USN_PIPE, UsnCursorStore, query_usn_journal_direct};
@@ -49,6 +49,11 @@ enum Commands {
         /// Treat query as regex (implies content search).
         #[arg(short = 'r', long)]
         regex: bool,
+
+        /// Hybrid: content matches fused with semantic (meaning) matches from folders with
+        /// semantic search enabled (`magni semantic enable`).
+        #[arg(short = 'y', long)]
+        hybrid: bool,
 
         /// Case-sensitive matching.
         #[arg(short = 's', long)]
@@ -216,6 +221,24 @@ enum Commands {
         action: AnnotCommands,
     },
 
+    /// Semantic (meaning-based) search: opt folders in, see progress, fetch the model.
+    Semantic {
+        #[command(subcommand)]
+        action: Option<SemanticCommands>,
+    },
+
+    /// Files related to a note (similar meaning + links), or to `--text`.
+    Related {
+        path: Option<PathBuf>,
+        /// Find files related to this text instead of a file.
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Saved searches: list, add, remove, run.
     Saved {
         #[command(subcommand)]
@@ -310,6 +333,23 @@ enum AnnotCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum SemanticCommands {
+    /// Show folders, progress and model state (default).
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable semantic search for a folder (downloads the ~135 MB model once, verified).
+    Enable { path: PathBuf },
+    /// Disable semantic search for a folder and delete its vectors.
+    Disable { path: PathBuf },
+    /// Download the model and ONNX Runtime now.
+    Setup,
+    /// Embed pending documents in the foreground (standalone; the daemon does this itself).
+    Index,
+}
+
+#[derive(Debug, Subcommand)]
 enum SavedCommands {
     /// Save (or overwrite) a named search.
     Add {
@@ -365,6 +405,7 @@ async fn main() -> Result<()> {
             query,
             content,
             regex,
+            hybrid,
             case_sensitive,
             context,
             limit,
@@ -374,6 +415,8 @@ async fn main() -> Result<()> {
             let raw = query.join(" ");
             let mode = if regex {
                 QueryMode::Regex
+            } else if hybrid {
+                QueryMode::Hybrid
             } else if content {
                 QueryMode::Content
             } else {
@@ -997,6 +1040,72 @@ async fn main() -> Result<()> {
             }
         },
 
+        Commands::Semantic { action } => {
+            let action = action.unwrap_or(SemanticCommands::Status { json: false });
+            let (req, json) = match action {
+                SemanticCommands::Status { json } => (IpcRequest::SemanticStatus, json),
+                SemanticCommands::Enable { path } => {
+                    (IpcRequest::SetSemanticRoot { path: absolute(&path), enabled: true }, false)
+                }
+                SemanticCommands::Disable { path } => {
+                    (IpcRequest::SetSemanticRoot { path: absolute(&path), enabled: false }, false)
+                }
+                SemanticCommands::Setup => (IpcRequest::SemanticSetup, false),
+                SemanticCommands::Index => {
+                    semantic_index_foreground(&config)?;
+                    (IpcRequest::SemanticStatus, false)
+                }
+            };
+            match engine_request(&config, cli.standalone, req).await? {
+                IpcResponse::SemanticStatus(st) if json => println!("{}", serde_json::to_string_pretty(&st)?),
+                IpcResponse::SemanticStatus(st) => print_semantic_status(&st),
+                IpcResponse::Ack { message } => println!("{message}"),
+                IpcResponse::Error { message } => bail!(message),
+                other => bail!("unexpected response: {other:?}"),
+            }
+        }
+
+        Commands::Related { path, text, limit, json } => {
+            if path.is_none() && text.is_none() {
+                bail!("give a file path or --text");
+            }
+            let req = IpcRequest::Related { path: path.as_deref().map(absolute), text, limit };
+            match engine_request(&config, cli.standalone, req).await? {
+                IpcResponse::Related(r) if json => println!("{}", serde_json::to_string_pretty(&r)?),
+                IpcResponse::Related(r) => {
+                    if !r.semantic_available {
+                        println!("(semantic search unavailable here — showing links only; see `magni semantic`)");
+                    }
+                    if r.items.is_empty() {
+                        println!("(nothing related found)");
+                    }
+                    for it in &r.items {
+                        let why: Vec<&str> = it
+                            .reasons
+                            .iter()
+                            .map(|r| match r {
+                                RelatedReason::Similar => "similar",
+                                RelatedReason::LinksTo => "links to",
+                                RelatedReason::LinkedFrom => "linked from",
+                            })
+                            .collect();
+                        let loc = match (&it.anchor, it.line) {
+                            (Some(a), _) => format!("  [{a}]"),
+                            (None, Some(l)) => format!(":{l}"),
+                            _ => String::new(),
+                        };
+                        let sim = it.similarity.map(|s| format!(" {s:.2}")).unwrap_or_default();
+                        println!("{}{loc}  ({}{sim})", it.full_path, why.join(", "));
+                        if let Some(sn) = &it.snippet {
+                            println!("    {sn}");
+                        }
+                    }
+                }
+                IpcResponse::Error { message } => bail!(message),
+                other => bail!("unexpected response: {other:?}"),
+            }
+        }
+
         Commands::Saved { action } => match action {
             None => match engine_request(&config, cli.standalone, IpcRequest::SavedSearches).await? {
                 IpcResponse::SavedSearches(list) => {
@@ -1139,7 +1248,7 @@ async fn engine_request(
     engine_standalone(config, req)
 }
 
-/// Daemon protocol version needed for a request (v2 links, v3 annotations).
+/// Daemon protocol version needed for a request (v2 links, v3 annotations, v4 semantic).
 fn min_proto(req: &IpcRequest) -> u32 {
     match req {
         IpcRequest::Backlinks { .. }
@@ -1148,6 +1257,10 @@ fn min_proto(req: &IpcRequest) -> u32 {
         | IpcRequest::CompleteLink { .. }
         | IpcRequest::ListCollections
         | IpcRequest::SetCollection { .. } => 2,
+        IpcRequest::Related { .. }
+        | IpcRequest::SemanticStatus
+        | IpcRequest::SetSemanticRoot { .. }
+        | IpcRequest::SemanticSetup => 4,
         // Tag listings merge user tags since v3.
         _ => 3,
     }
@@ -1252,9 +1365,106 @@ fn engine_standalone(config: &MagniConfig, req: IpcRequest) -> Result<IpcRespons
         IpcRequest::ImportAnnotations { json, mode } => {
             IpcResponse::AnnotationsImported(mgr.import_annotations(&json, mode)?)
         }
+        IpcRequest::Related { path, text, limit } => {
+            IpcResponse::Related(mgr.related(path.as_deref(), text.as_deref(), limit)?)
+        }
+        IpcRequest::SemanticStatus => {
+            mgr.semantic_reconcile_all();
+            IpcResponse::SemanticStatus(mgr.semantic_status())
+        }
+        IpcRequest::SetSemanticRoot { path, enabled } => {
+            let st = mgr.set_semantic_root(&path, enabled)?;
+            if enabled {
+                println!(
+                    "Semantic search enabled for {} ({} documents queued).",
+                    path.display(),
+                    st.roots.iter().map(|r| r.pending).sum::<u64>()
+                );
+                println!("No daemon running: run `magni semantic index` to embed them now, or start magnid.");
+            }
+            IpcResponse::SemanticStatus(st)
+        }
+        IpcRequest::SemanticSetup => {
+            semantic_setup_with_progress(&mgr)?;
+            IpcResponse::Ack { message: "semantic model installed".into() }
+        }
         other => bail!("not a knowledge-engine request: {other:?}"),
     };
     Ok(resp)
+}
+
+fn semantic_setup_with_progress(mgr: &IndexManager) -> Result<()> {
+    if mgr.semantic_model_ready() {
+        return Ok(());
+    }
+    let mut last = std::time::Instant::now();
+    mgr.semantic_setup(|done, total| {
+        if last.elapsed().as_millis() > 250 || done == total {
+            last = std::time::Instant::now();
+            eprint!("\r  downloading model: {:.1} / {:.1} MB   ", done as f64 / 1e6, total as f64 / 1e6);
+        }
+    })?;
+    eprintln!();
+    Ok(())
+}
+
+/// Standalone: download the model if needed and embed every pending document, with progress.
+fn semantic_index_foreground(config: &MagniConfig) -> Result<()> {
+    let mgr = IndexManager::new(config.data_dir.clone());
+    mgr.load_from_disk()?;
+    let mounted: Vec<_> = discover_mounted_volumes().into_iter().map(|d| d.info).collect();
+    mgr.sync_mounted_volumes(&mounted);
+    mgr.semantic_reconcile_all();
+    let total = mgr.semantic_pending();
+    if total == 0 {
+        println!("Nothing to embed.");
+        return Ok(());
+    }
+    semantic_setup_with_progress(&mgr)?;
+    let start = std::time::Instant::now();
+    let (mut files, mut passages) = (0usize, 0usize);
+    loop {
+        let step = mgr.semantic_step(8)?;
+        files += step.files;
+        passages += step.passages;
+        eprint!("\r  embedded {files} / {total} documents ({passages} passages)   ");
+        if step.remaining == 0 || step.blocked {
+            break;
+        }
+    }
+    eprintln!();
+    mgr.save_semantic(true)?;
+    println!("Done in {:.1} s.", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn print_semantic_status(st: &magni_core::SemanticStatus) {
+    use magni_core::ModelState;
+    let model = match &st.model {
+        ModelState::Missing => "not downloaded (`magni semantic setup`)".to_string(),
+        ModelState::Downloading { done, total } => {
+            format!("downloading {:.1} / {:.1} MB", *done as f64 / 1e6, *total as f64 / 1e6)
+        }
+        ModelState::Ready => "ready (not loaded)".to_string(),
+        ModelState::Loaded => "loaded".to_string(),
+        ModelState::Failed { message } => format!("FAILED: {message}"),
+    };
+    println!("model:    {} — {model}", st.model_id);
+    if st.roots.is_empty() {
+        println!("folders:  none (`magni semantic enable <folder>`)");
+        return;
+    }
+    println!(
+        "vectors:  {} passages, {:.1} MB on disk{}",
+        st.total_chunks,
+        st.vector_bytes as f64 / 1e6,
+        if st.paused_on_battery { "  (paused: on battery)" } else { "" }
+    );
+    println!("folders:");
+    for r in &st.roots {
+        let pending = if r.pending > 0 { format!(", {} pending", r.pending) } else { String::new() };
+        println!("  {}  ({} documents, {} passages{pending})", r.path, r.files, r.chunks);
+    }
 }
 
 fn load_volumes_standalone(config: &MagniConfig) -> Result<Vec<VolumeInfo>> {
@@ -1353,6 +1563,15 @@ fn print_content_results(resp: &SearchResponse, color: bool) {
             )
         } else {
             format!(" [OFFLINE: {} — trigram match]", hit.volume_label)
+        };
+        let badge = match &hit.semantic {
+            Some(m) if hit.match_count == 0 => format!(
+                " (semantic {:.2}{})",
+                m.similarity,
+                m.anchor.as_ref().map(|a| format!(", {a}")).unwrap_or_default()
+            ),
+            Some(m) => format!("{badge} (+ semantic {:.2})", m.similarity),
+            None => badge,
         };
         println!("\n{c_path}{}{c_reset}{c_dim}{badge}{c_reset}", hit.full_path);
 

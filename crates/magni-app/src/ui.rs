@@ -19,8 +19,8 @@ use gpui::{
     percentage, point, prelude::*, px, relative, rgb, rgba, size, svg, uniform_list,
 };
 use magni_core::{
-    FileAnnotations, FileCategory, MagniConfig, OnlineFilter, Query, QueryMode, SearchHit, SizeConstraint,
-    SortOrder, TypeFilter, VolumeInfo,
+    FileAnnotations, FileCategory, MagniConfig, ModelState, OnlineFilter, Query, QueryMode,
+    SearchHit, SemanticStatus, SizeConstraint, SortOrder, TypeFilter, VolumeInfo,
 };
 use magni_index::IndexStatus;
 use std::ops::Range;
@@ -239,6 +239,7 @@ pub struct MagniAppView {
     offline_volumes_searched: usize,
     daemon_connected: bool,
     status: Option<IndexStatus>,
+    semantic_status: Option<SemanticStatus>,
     volumes: Vec<VolumeInfo>,
     active_watchers: usize,
     indexing_progress: Option<IndexingProgressState>,
@@ -328,6 +329,7 @@ impl MagniAppView {
             offline_volumes_searched: 0,
             daemon_connected: false,
             status: None,
+            semantic_status: None,
             volumes: Vec::new(),
             active_watchers: 0,
             indexing_progress: None,
@@ -893,6 +895,14 @@ impl MagniAppView {
                 }
                 cx.notify();
             }
+            BackendEvent::SemanticStatus(st) => {
+                self.semantic_status = Some(st);
+                cx.notify();
+            }
+            BackendEvent::SemanticError(err) => {
+                self.toast_msg = Some(self.locale.toast_semantic_failed(&err));
+                cx.notify();
+            }
         }
     }
 
@@ -1062,9 +1072,10 @@ impl MagniAppView {
 
     fn cycle_mode(&mut self, cx: &mut Context<Self>) {
         self.mode = match self.mode {
-            QueryMode::Content => QueryMode::Regex,
+            QueryMode::Content => QueryMode::Hybrid,
+            QueryMode::Hybrid => QueryMode::Regex,
             QueryMode::Regex => QueryMode::Filename,
-            QueryMode::Filename | QueryMode::Hybrid => QueryMode::Content,
+            QueryMode::Filename => QueryMode::Content,
         };
         self.trigger_search();
         cx.notify();
@@ -1088,6 +1099,9 @@ impl MagniAppView {
         self.open_dropdown = if self.open_dropdown == Some(which) {
             None
         } else {
+            if which == ActiveDropdown::Folders {
+                self.backend.refresh_semantic_status();
+            }
             Some(which)
         };
         cx.notify();
@@ -1530,6 +1544,13 @@ impl MagniAppView {
                         s.mode_content,
                         QueryMode::Content,
                         p.accent_blue,
+                        cx,
+                    ))
+                    .child(mode_btn(
+                        "mode-hybrid",
+                        s.mode_hybrid,
+                        QueryMode::Hybrid,
+                        p.accent_amber,
                         cx,
                     ))
                     .child(mode_btn(
@@ -2592,11 +2613,26 @@ impl MagniAppView {
             for (idx, vol) in self.volumes.iter().enumerate() {
                 let vid_remove = vol.id.clone();
                 let path_reindex = vol.mount_point.clone();
+                let path_semantic = vol.mount_point.clone();
                 let online = vol.online;
                 let path_str = vol.last_mount_point.display().to_string();
+                let sem_root = self.semantic_status.as_ref().and_then(|st| {
+                    let norm = normalize_path_key(&path_str);
+                    st.roots
+                        .iter()
+                        .find(|r| normalize_path_key(&r.path) == norm)
+                });
+                let sem_enabled = sem_root.is_some();
                 let synced_str = format_datetime_short(vol.last_indexed_ms);
                 let fs_str = vol.filesystem.to_string();
-                let stats_line = loc.volume_stats(vol.indexed_files, &fs_str, &synced_str);
+                let stats_line = match sem_root {
+                    Some(sr) => format!(
+                        "{} · {}",
+                        loc.volume_stats(vol.indexed_files, &fs_str, &synced_str),
+                        loc.semantic_summary(sr.chunks, sr.pending)
+                    ),
+                    None => loc.volume_stats(vol.indexed_files, &fs_str, &synced_str),
+                };
 
                 rows.push(
                     div()
@@ -2684,6 +2720,48 @@ impl MagniAppView {
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                .when_some(path_semantic, |el, mp| {
+                                    el.child(
+                                        div()
+                                            .id(("vol-semantic", idx))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(if sem_enabled {
+                                                rgb(p.bg_accent_amber_tint)
+                                            } else {
+                                                rgb(p.bg_input)
+                                            })
+                                            .border_1()
+                                            .border_color(if sem_enabled {
+                                                rgb(p.accent_amber)
+                                            } else {
+                                                rgb(p.border_subtle)
+                                            })
+                                            .hover(move |st| {
+                                                st.border_color(rgb(p.accent_amber))
+                                                    .text_color(rgb(p.text_primary))
+                                            })
+                                            .text_xs()
+                                            .text_color(if sem_enabled {
+                                                rgb(p.accent_amber)
+                                            } else {
+                                                rgb(p.text_secondary)
+                                            })
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.backend
+                                                    .set_semantic_root(mp.clone(), !sem_enabled);
+                                                cx.notify();
+                                            }))
+                                            .child(if sem_enabled {
+                                                s.semantic_on
+                                            } else {
+                                                s.semantic_off
+                                            }),
+                                    )
+                                })
                                 .when_some(path_reindex, |el, mp| {
                                     el.child(
                                         div()
@@ -2743,7 +2821,7 @@ impl MagniAppView {
                 .child(
                     div()
                         .id("folders-manager-panel")
-                        .w(px(560.0))
+                        .w(px(640.0))
                         .rounded_md()
                         .bg(rgb(p.bg_dropdown))
                         .border_1()
@@ -2850,7 +2928,84 @@ impl MagniAppView {
                                 .flex()
                                 .flex_col()
                                 .children(rows),
-                        ),
+                        )
+                        // K4 semantic status footer
+                        .when_some(self.semantic_status.clone(), |el, st| {
+                            let pending: u64 = st.roots.iter().map(|r| r.pending).sum();
+                            let (model_label, show_setup, is_err) = match &st.model {
+                                ModelState::Missing => (s.semantic_model_missing.to_string(), true, false),
+                                ModelState::Downloading { done, total } => {
+                                    (loc.semantic_downloading(*done, *total), false, false)
+                                }
+                                ModelState::Ready => (s.semantic_model_ready.to_string(), false, false),
+                                ModelState::Loaded => (s.semantic_model_loaded.to_string(), false, false),
+                                ModelState::Failed { message } => {
+                                    (format!("{} ({message})", s.semantic_model_missing), true, true)
+                                }
+                            };
+                            let detail = if st.paused_on_battery {
+                                format!(
+                                    "{} · {}",
+                                    loc.semantic_summary(st.total_chunks, pending),
+                                    s.semantic_paused_battery
+                                )
+                            } else if st.total_chunks > 0 || pending > 0 {
+                                loc.semantic_summary(st.total_chunks, pending)
+                            } else {
+                                String::new()
+                            };
+                            el.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .bg(rgb(p.bg_dropdown_header))
+                                    .border_t_1()
+                                    .border_color(rgb(p.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(if is_err {
+                                                rgb(p.text_danger)
+                                            } else {
+                                                rgb(p.text_muted)
+                                            })
+                                            .truncate()
+                                            .child(if detail.is_empty() {
+                                                model_label
+                                            } else {
+                                                format!("{model_label} · {detail}")
+                                            }),
+                                    )
+                                    .when(show_setup, |el| {
+                                        el.child(
+                                            div()
+                                                .id("panel-semantic-setup")
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(rgb(p.bg_accent_amber_tint))
+                                                .border_1()
+                                                .border_color(rgb(p.accent_amber))
+                                                .text_xs()
+                                                .text_color(rgb(p.accent_amber))
+                                                .whitespace_nowrap()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.backend.semantic_setup();
+                                                    cx.notify();
+                                                }))
+                                                .child(s.semantic_setup_btn),
+                                        )
+                                    }),
+                            )
+                        }),
                 ),
         )
         .with_priority(20)
@@ -3198,6 +3353,26 @@ impl MagniAppView {
                                                                         .child(
                                                                             s.badge_offline_upper,
                                                                         ),
+                                                                )
+                                                            })
+                                                            .when_some(hit.semantic.as_ref(), |el, m| {
+                                                                el.child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded_sm()
+                                                                        .bg(rgb(
+                                                                            p.bg_accent_amber_tint,
+                                                                        ))
+                                                                        .text_xs()
+                                                                        .line_height(px(14.0))
+                                                                        .text_color(rgb(
+                                                                            p.accent_amber,
+                                                                        ))
+                                                                        .child(loc.semantic_badge(
+                                                                            m.similarity,
+                                                                            m.anchor.as_deref(),
+                                                                        )),
                                                                 )
                                                             })
                                                             .child(
@@ -3729,6 +3904,24 @@ impl MagniAppView {
     fn render_preview_body(&self, hit: &SearchHit) -> impl IntoElement {
         let p = self.palette();
         let mut container = div().flex().flex_col().gap_0p5();
+
+        if let Some(m) = &hit.semantic {
+            container = container.child(
+                div()
+                    .mb_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(p.bg_accent_amber_tint))
+                    .text_color(rgb(p.accent_amber))
+                    .child(self.locale.semantic_preview_banner(
+                        m.similarity,
+                        m.line_start,
+                        m.line_end,
+                        m.anchor.as_deref(),
+                    )),
+            );
+        }
 
         if !hit.context_hunks.is_empty() {
             for (hunk_idx, hunk) in hit.context_hunks.iter().enumerate() {
@@ -4351,7 +4544,20 @@ fn first_match_snippet(hit: &SearchHit) -> Option<String> {
             }
         }
     }
+    // Semantic-only hybrid hits carry passage excerpts with `is_match = false`.
+    for hunk in &hit.context_hunks {
+        for line in &hunk.lines {
+            let trimmed = line.text.trim();
+            if !trimmed.is_empty() {
+                return Some(format!("L{}: {trimmed}", line.line_number));
+            }
+        }
+    }
     None
+}
+
+fn normalize_path_key(p: &str) -> String {
+    p.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
 fn format_date_short(mtime_ms: i64) -> String {

@@ -1,0 +1,25 @@
+[package]
+name = "magni-embed"
+version.workspace = true
+edition.workspace = true
+description = "K4 text embeddings: Embedder trait, multilingual-e5-small INT8 via ONNX Runtime, verified model download."
+
+[dependencies]
+anyhow.workspace = true
+# load-dynamic: onnxruntime.dll is fetched on opt-in (see model::ORT_RUNTIME), so executables do not
+# grow and nothing is loaded until semantic search is used.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22"] }
+# Precompiled SentencePiece normalizer (the same crate HF tokenizers uses); see unigram.rs.
+spm_precompiled = "0.1.4"
+sha2 = "0.10"
+# Downloads use the OS TLS stack (SChannel) and OS root certificates: no bundled crypto.
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+zip.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# Reference implementation for the tokenizer equivalence test only.
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+tempfile = "3"

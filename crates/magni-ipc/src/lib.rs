@@ -3,8 +3,8 @@ pub mod usn;
 use anyhow::{Context, Result, bail};
 use magni_core::{
     BacklinksResponse, CollectionInfo, FileAnnotations, Highlight, HighlightInput, ImportMode,
-    ImportStats, LinkCompletion, LinkTarget, OutlinksResponse, Query, SavedSearch, SearchResponse,
-    TagCount, VolumeId, VolumeInfo,
+    ImportStats, LinkCompletion, LinkTarget, OutlinksResponse, Query, RelatedResponse, SavedSearch,
+    SearchResponse, SemanticStatus, TagCount, VolumeId, VolumeInfo,
 };
 use magni_index::{ContentBatchStats, IndexStatus, LinkBatchStats};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// IPC protocol version. Bump when requests/responses change incompatibly.
 /// v1: original search/index protocol. v2: `Hello` handshake + K1 link-graph requests.
-/// v3: K3 sidecar annotations.
+/// v3: K3 sidecar annotations. v4: K4 semantic search (`Related`, `SemanticStatus`, ...).
 /// Shared with the vendored client crate `magni-proto`.
 pub const PROTO_VERSION: u32 = magni_proto::PROTO_VERSION;
 
@@ -78,6 +78,15 @@ pub enum IpcRequest {
     PruneMissingAnnotations { older_than_days: Option<u32> },
     ExportAnnotations,
     ImportAnnotations { json: String, mode: ImportMode },
+
+    /// K4: files related to `path` or to free `text` (semantic ∪ link neighbours).
+    Related { path: Option<PathBuf>, text: Option<String>, limit: usize },
+    SemanticStatus,
+    /// Opt a folder in to (or out of) semantic indexing. Enabling also starts the one-time,
+    /// verified model download if needed.
+    SetSemanticRoot { path: PathBuf, enabled: bool },
+    /// Download the model and ONNX Runtime now (no-op if present).
+    SemanticSetup,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +136,9 @@ pub enum IpcResponse {
     /// Pretty JSON export document.
     AnnotationsExport(String),
     AnnotationsImported(ImportStats),
+
+    Related(RelatedResponse),
+    SemanticStatus(SemanticStatus),
 }
 
 pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<()>
@@ -225,6 +237,9 @@ mod wire_compat {
             ClientRequest::ListCollections,
             ClientRequest::Annotations { path: "C:/v/a.pdf".into() },
             ClientRequest::SavedSearches,
+            ClientRequest::Related { path: Some("C:/v/a.md".into()), text: None, limit: 5 },
+            ClientRequest::Related { path: None, text: Some("貓".into()), limit: 5 },
+            ClientRequest::SemanticStatus,
         ];
         for r in reqs {
             let ipc: IpcRequest = via_json(&r);
@@ -299,6 +314,27 @@ mod wire_compat {
                 created_ms: 1,
                 updated_ms: 2,
             }]),
+            IpcResponse::Related(RelatedResponse {
+                items: vec![magni_core::RelatedItem {
+                    full_path: "C:/v/b.md".into(),
+                    rel_path: "v/b.md".into(),
+                    score: 0.03,
+                    similarity: Some(0.8),
+                    reasons: vec![magni_core::RelatedReason::Similar, magni_core::RelatedReason::LinkedFrom],
+                    line: Some(4),
+                    anchor: Some("Page 2".into()),
+                    snippet: Some("x".into()),
+                }],
+                semantic_available: true,
+            }),
+            IpcResponse::SemanticStatus(SemanticStatus {
+                model_id: "m".into(),
+                model: magni_core::ModelState::Downloading { done: 1, total: 2 },
+                roots: vec![magni_core::SemanticRoot { path: "C:/v".into(), files: 1, chunks: 2, pending: 0 }],
+                total_chunks: 2,
+                vector_bytes: 3,
+                paused_on_battery: false,
+            }),
         ];
         for r in resps {
             let c: ClientResponse = via_json(&r);

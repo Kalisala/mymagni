@@ -525,6 +525,7 @@ impl VolumePartition {
                 name_highlights: highlights,
                 match_count: 0,
                 context_hunks: Vec::new(),
+                semantic: None,
             });
         };
 

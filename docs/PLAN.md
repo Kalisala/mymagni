@@ -154,12 +154,31 @@ MyMagni grows from machine-wide search into a **local knowledge engine**: it ind
   - saved searches are not yet listed in the app;
   - no `tag:` query filter in the search syntax yet.
 
-## K4 — Hybrid Semantic Search (supersedes Phase 6) · L
+## K4 — Hybrid Semantic Search (supersedes Phase 6) · L — ✅ implemented (MyMagni branch `k4-semantic`, MyMD branch `k4-related-tab`)
 
 - Chunking aligned to Markdown headings and existing `[Page N]` / `[Sheet: X]` / `[Slide N]` anchors so every hit has a precise citation.
-- Multilingual INT8 ONNX embeddings via `ort` (D4); `usearch` HNSW; Reciprocal Rank Fusion with lexical results.
-- Opt-in per collection/folder; throttled on battery and under load; mmap'd vectors to respect the < 150 MB idle RAM target.
+- Multilingual INT8 ONNX embeddings via `ort` (D4); mmap'd int8 vector store behind a `VectorIndex` trait (exact search now; swap-ready for HNSW later); Reciprocal Rank Fusion with lexical results.
+- Opt-in per collection/folder; throttled on battery and under load; mmap'd vectors and idle model unloading to respect the < 150 MB idle RAM target.
 - `Related { path | text }` = semantic neighbours ∪ link-graph neighbours → **Related** tab in MyMD.
+
+**Shipped**
+
+- **`magni-embed` crate.**
+  - `Embedder` trait with `OnnxEmbedder` (`intfloat/multilingual-e5-small` INT8 ONNX, 384 dims, MIT, pinned Hugging Face revision `761b726` verified by SHA-256) and deterministic `HashEmbedder` for tests.
+  - Dynamic ONNX Runtime loading (`ort` `load-dynamic`): CPU-only `onnxruntime.dll` (1.32.0, MIT) is fetched and SHA-256-verified on opt-in alongside the model (~135 MB total), keeping binaries lean (`magni` 9.1 MB, `magnid` 9.3 MB) and using OS SChannel TLS (`ureq` `native-tls-no-default`).
+  - Minimal SentencePiece Unigram tokenizer (`unigram.rs` + `spm_precompiled`) verified token-for-token against Hugging Face `tokenizers` on a multilingual corpus (saving ~3.4 MB per binary).
+- **Semantic engine (`magni-index/src/semantic/`).**
+  - `chunk.rs`: section-aligned passage chunker preserving Markdown heading breadcrumbs and `[Page N]` / `[Sheet: X]` / `[Slide N]` anchors, with CJK-aware token budgeting.
+  - `vectors.rs`: per-volume int8-quantized mmap'd vector store (`<data>/semantic/<volume>.vecs` + `.meta`) with in-RAM delta, tombstones and compaction behind a `VectorIndex` trait.
+  - `mod.rs`: opt-in folder roots (`<data>/semantic/config.json`), live watcher/rescan hooks, background `semantic_step`, `QueryMode::Hybrid` (RRF fusion with lexical content hits, falling back cleanly when semantic is off), and `related(path | text)` (semantic ∪ link neighbours).
+- **Daemon throttling (`magnid`).**
+  - Background worker runs at Windows `THREAD_MODE_BACKGROUND_BEGIN` with 1 intra-op thread, ~50% duty cycle, pauses automatically on battery (`GetSystemPowerStatus`), persists after idle, and unloads the ONNX model after 2 minutes idle.
+- **Protocol v4 (`magni-proto` 0.4.0 / `magni-ipc`).**
+  - `magni-proto` adds `Related { path, text, limit }` and `SemanticStatus` (`MIN_SEMANTIC_PROTO = 4`); `magni-ipc` adds `SetSemanticRoot` and `SemanticSetup`.
+- **CLI:** `magni search -y/--hybrid`, `magni semantic [status|enable|disable|setup|index]`, `magni related <path> | --text <text>`.
+- **MyMagni app:** `Hybrid` search mode pill (and `Tab` cycling), semantic similarity + anchor pills on hits, semantic citation banner in preview, per-folder `Semantic` toggle + model status/download footer in the Folders panel (`en` + `zh-TW`), and line-accurate MyMD launch for semantic-only Markdown hits.
+- **MyMD:** **Related** sidebar tab (shown when `magnid` speaks proto ≥ 4), displaying semantic + link neighbours with reason/similarity badges, passage anchors/snippets, and click-to-jump.
+- **Measured (release, Windows 11):** real e5-small INT8 hybrid query ~6–7 ms end-to-end over the named pipe (~5 ms per text embed); `magni.exe` 9.13 MB, `magnid.exe` 9.29 MB.
 
 ## K5 — MCP Server · S
 

@@ -68,6 +68,9 @@ pub struct SearchHit {
     pub match_count: usize,
     /// Context snippet hunks (populated in content/regex/hybrid mode).
     pub context_hunks: Vec<ContextHunk>,
+    /// K4: best semantically matching passage (hybrid mode only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<crate::semantic::SemanticMatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

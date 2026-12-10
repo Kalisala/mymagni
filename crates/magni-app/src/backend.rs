@@ -1,6 +1,6 @@
 use magni_core::{
-    FileAnnotations, FilesystemKind, IgnoreRules, MagniConfig, Query, SearchResponse, VolumeId,
-    VolumeInfo,
+    FileAnnotations, FilesystemKind, IgnoreRules, MagniConfig, Query, SearchResponse,
+    SemanticStatus, VolumeId, VolumeInfo,
 };
 use magni_fs::ntfs::{
     DEFAULT_USN_PIPE, NTFS_ROOT_FRN_INDEX, UsnCursor, UsnCursorStore, UsnDeltaStatus,
@@ -27,6 +27,7 @@ enum QueryCmd {
     LoadPreview { gen_id: u64, full_path: String, online: bool },
     Annotate { full_path: String, op: AnnotOp },
     RefreshStatus,
+    RefreshSemantic,
 }
 
 /// K3 annotation operations on one file.
@@ -54,6 +55,8 @@ enum IndexerCmd {
     IndexPath { path: PathBuf },
     RemoveVolume { volume_id: VolumeId },
     SyncAllOnline,
+    SetSemanticRoot { path: PathBuf, enabled: bool },
+    SemanticSetup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +138,8 @@ pub enum BackendEvent {
         volumes: Vec<VolumeInfo>,
         active_watchers: usize,
     },
+    SemanticStatus(SemanticStatus),
+    SemanticError(String),
 }
 
 struct StandaloneRuntime {
@@ -175,6 +180,34 @@ impl StandaloneRuntime {
             .spawn(move || {
                 mgr_links.index_all_links();
                 let _ = mgr_links.save_dirty_links(None);
+            });
+
+        // K4 semantic background worker (idle = zero work, model stays unloaded).
+        let mgr_sem = Arc::clone(&mgr);
+        let evt_sem = evt_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("magni-app-semantic".into())
+            .spawn(move || {
+                mgr_sem.semantic_reconcile_all();
+                loop {
+                    mgr_sem.semantic_maintenance(Duration::from_secs(120));
+                    if mgr_sem.semantic_pending() == 0 {
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                    let t = Instant::now();
+                    match mgr_sem.semantic_step(4) {
+                        Ok(step) if step.blocked => std::thread::sleep(Duration::from_secs(5)),
+                        Ok(step) => {
+                            if step.files > 0 || step.remaining == 0 {
+                                let _ = evt_sem
+                                    .send(BackendEvent::SemanticStatus(mgr_sem.semantic_status()));
+                            }
+                            std::thread::sleep(t.elapsed().min(Duration::from_secs(2)));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_secs(30)),
+                    }
+                }
             });
 
         let mgr_bg = Arc::clone(&mgr);
@@ -244,6 +277,7 @@ impl StandaloneRuntime {
         for vol in self.mgr.list_volumes() {
             let _ = self.mgr.persist_volume(&vol.id);
         }
+        let _ = self.mgr.save_semantic(true);
         let _ = self.mgr.flush_all();
     }
 
@@ -363,6 +397,13 @@ impl SearchBackend {
                                 QueryCmd::RefreshStatus => {
                                     send_status_event(&rt, &cfg, &shared, &evt);
                                 }
+                                QueryCmd::RefreshSemantic => {
+                                    if let Some(st) =
+                                        fetch_semantic_status(&rt, &cfg, &shared, &evt)
+                                    {
+                                        let _ = evt.send(BackendEvent::SemanticStatus(st));
+                                    }
+                                }
                             }
                         }
                     }
@@ -462,6 +503,26 @@ impl SearchBackend {
                                 }
                                 send_status_event(&rt, &cfg, &shared, &evt);
                             }
+                            IndexerCmd::SetSemanticRoot { path, enabled } => {
+                                match run_set_semantic_root(&rt, &cfg, &shared, &evt, &path, enabled)
+                                {
+                                    Ok(st) => {
+                                        let _ = evt.send(BackendEvent::SemanticStatus(st));
+                                    }
+                                    Err(err) => {
+                                        let _ = evt.send(BackendEvent::SemanticError(err));
+                                    }
+                                }
+                            }
+                            IndexerCmd::SemanticSetup => {
+                                if let Err(err) = run_semantic_setup(&rt, &cfg, &shared, &evt) {
+                                    let _ = evt.send(BackendEvent::SemanticError(err));
+                                } else if let Some(st) =
+                                    fetch_semantic_status(&rt, &cfg, &shared, &evt)
+                                {
+                                    let _ = evt.send(BackendEvent::SemanticStatus(st));
+                                }
+                            }
                         }
                     }
                 })
@@ -523,6 +584,20 @@ impl SearchBackend {
     pub fn refresh_status(&self) {
         let _ = self.query_tx.send(QueryCmd::RefreshStatus);
     }
+
+    pub fn refresh_semantic_status(&self) {
+        let _ = self.query_tx.send(QueryCmd::RefreshSemantic);
+    }
+
+    pub fn set_semantic_root(&self, path: PathBuf, enabled: bool) {
+        let _ = self
+            .indexer_tx
+            .send(IndexerCmd::SetSemanticRoot { path, enabled });
+    }
+
+    pub fn semantic_setup(&self) {
+        let _ = self.indexer_tx.send(IndexerCmd::SemanticSetup);
+    }
 }
 
 fn send_status_event(
@@ -538,6 +613,9 @@ fn send_status_event(
         volumes,
         active_watchers,
     });
+    if let Some(st) = fetch_semantic_status(rt, config, shared, evt_tx) {
+        let _ = evt_tx.send(BackendEvent::SemanticStatus(st));
+    }
 }
 
 fn run_search(
@@ -592,6 +670,112 @@ fn run_annotate(
         AnnotOp::SetNote(note) => st.mgr.set_note(&path, note.as_deref()),
     };
     res.map_err(|e| format!("{e:#}"))
+}
+
+fn daemon_supports_semantic(rt: &tokio::runtime::Runtime, config: &MagniConfig) -> bool {
+    let hello = IpcRequest::Hello {
+        client: "mymagni-app".into(),
+        proto_version: magni_ipc::PROTO_VERSION,
+    };
+    matches!(
+        rt.block_on(send_request(&config.pipe_name, &hello)),
+        Ok(IpcResponse::Hello { proto_version, .. }) if proto_version >= magni_proto::MIN_SEMANTIC_PROTO
+    )
+}
+
+fn fetch_semantic_status(
+    rt: &tokio::runtime::Runtime,
+    config: &MagniConfig,
+    shared: &SharedStandalone,
+    evt_tx: &Sender<BackendEvent>,
+) -> Option<SemanticStatus> {
+    if daemon_supports_semantic(rt, config) {
+        if let Ok(IpcResponse::SemanticStatus(st)) =
+            rt.block_on(send_request(&config.pipe_name, &IpcRequest::SemanticStatus))
+        {
+            return Some(st);
+        }
+    }
+    let st = get_or_init_standalone(shared, config, evt_tx);
+    Some(st.mgr.semantic_status())
+}
+
+fn run_set_semantic_root(
+    rt: &tokio::runtime::Runtime,
+    config: &MagniConfig,
+    shared: &SharedStandalone,
+    evt_tx: &Sender<BackendEvent>,
+    path: &Path,
+    enabled: bool,
+) -> Result<SemanticStatus, String> {
+    if daemon_supports_semantic(rt, config) {
+        return match rt.block_on(send_request(
+            &config.pipe_name,
+            &IpcRequest::SetSemanticRoot {
+                path: path.to_path_buf(),
+                enabled,
+            },
+        )) {
+            Ok(IpcResponse::SemanticStatus(st)) => Ok(st),
+            Ok(IpcResponse::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected response: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    let st = get_or_init_standalone(shared, config, evt_tx);
+    let status = st
+        .mgr
+        .set_semantic_root(path, enabled)
+        .map_err(|e| format!("{e:#}"))?;
+    if enabled && !st.mgr.semantic_model_ready() {
+        let mgr = Arc::clone(&st.mgr);
+        let evt = evt_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("magni-app-semantic-setup".into())
+            .spawn(move || {
+                let mut last = Instant::now();
+                let res = mgr.semantic_setup(|_, _| {
+                    if last.elapsed() >= Duration::from_millis(400) {
+                        last = Instant::now();
+                        let _ = evt.send(BackendEvent::SemanticStatus(mgr.semantic_status()));
+                    }
+                });
+                let _ = evt.send(BackendEvent::SemanticStatus(mgr.semantic_status()));
+                if let Err(err) = res {
+                    let _ = evt.send(BackendEvent::SemanticError(format!("{err:#}")));
+                }
+            });
+    }
+    Ok(status)
+}
+
+fn run_semantic_setup(
+    rt: &tokio::runtime::Runtime,
+    config: &MagniConfig,
+    shared: &SharedStandalone,
+    evt_tx: &Sender<BackendEvent>,
+) -> Result<(), String> {
+    if daemon_supports_semantic(rt, config) {
+        return match rt.block_on(send_request(&config.pipe_name, &IpcRequest::SemanticSetup)) {
+            Ok(IpcResponse::Ack { .. }) => Ok(()),
+            Ok(IpcResponse::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected response: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    let st = get_or_init_standalone(shared, config, evt_tx);
+    let mut last = Instant::now();
+    let res = st
+        .mgr
+        .semantic_setup(|_, _| {
+            if last.elapsed() >= Duration::from_millis(400) {
+                last = Instant::now();
+                let _ = evt_tx.send(BackendEvent::SemanticStatus(st.mgr.semantic_status()));
+            }
+        })
+        .map_err(|e| format!("{e:#}"));
+    let _ = evt_tx.send(BackendEvent::SemanticStatus(st.mgr.semantic_status()));
+    res
 }
 
 fn drive_letter_of_path(path: &Path) -> Option<char> {
@@ -988,13 +1172,14 @@ pub fn find_mymd() -> Option<PathBuf> {
         .clone()
 }
 
-/// Line of the first content match in a hit (1-based), if any.
+/// Line of the first content match in a hit (1-based), falling back to the best semantic passage.
 pub fn first_match_line(hit: &magni_core::SearchHit) -> Option<u64> {
     hit.context_hunks
         .iter()
         .flat_map(|h| h.lines.iter())
         .find(|l| l.is_match)
         .map(|l| l.line_number)
+        .or_else(|| hit.semantic.as_ref().map(|m| m.line_start as u64))
 }
 
 /// Open a search hit: Markdown goes to a new MyMD window at `line` (decision D3) when MyMD is

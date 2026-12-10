@@ -7,7 +7,7 @@ MIT OR Apache-2.0 OR LGPL-2.1-or-later) are used under their permissive
 license option (MIT or Apache-2.0).
 
 -------------------------------------------------------------------------------
-1. Direct Dependencies (33 crates)
+1. Direct Dependencies (37 crates)
 -------------------------------------------------------------------------------
 - anyhow 1.0.105 — MIT OR Apache-2.0
   https://github.com/dtolnay/anyhow
@@ -33,6 +33,8 @@ license option (MIT or Apache-2.0).
   https://github.com/RazrFalcon/memmap2-rs
 - notify 8.2.2 — CC0-1.0
   https://github.com/notify-rs/notify.git
+- ort 2.0.0-rc.15 — MIT OR Apache-2.0
+  https://github.com/pykeio/ort
 - parking_lot 0.12.5 — MIT OR Apache-2.0
   https://github.com/Amanieu/parking_lot
 - quick-xml 0.37.5 — MIT
@@ -53,6 +55,10 @@ license option (MIT or Apache-2.0).
   https://github.com/serde-rs/serde
 - serde_json 1.0.154 — MIT OR Apache-2.0
   https://github.com/serde-rs/json
+- sha2 0.10.9 — MIT OR Apache-2.0
+  https://github.com/RustCrypto/hashes
+- spm_precompiled 0.1.4 — Apache-2.0
+  https://github.com/huggingface/spm_precompiled
 - thiserror 1.0.69 — MIT OR Apache-2.0
   https://github.com/dtolnay/thiserror
 - thiserror 2.0.21 — MIT OR Apache-2.0
@@ -65,6 +71,8 @@ license option (MIT or Apache-2.0).
   https://github.com/tokio-rs/tracing
 - tracing-subscriber 0.3.23 — MIT
   https://github.com/tokio-rs/tracing
+- ureq 3.6.0 — MIT OR Apache-2.0
+  https://github.com/algesten/ureq
 - windows-sys 0.101.0 — MIT OR Apache-2.0
   https://github.com/microsoft/windows-rs
 - windows-sys 0.59.0 — MIT OR Apache-2.0
@@ -77,7 +85,7 @@ license option (MIT or Apache-2.0).
   https://github.com/gyscos/zstd-rs
 
 -------------------------------------------------------------------------------
-2. Complete Windows Dependency Tree (541 packages)
+2. Complete Windows Dependency Tree (560 packages)
 -------------------------------------------------------------------------------
 adler2 2.0.1 (0BSD OR MIT OR Apache-2.0) | https://github.com/oyvindln/adler2
 aes 0.8.4 (MIT OR Apache-2.0) | https://github.com/RustCrypto/block-ciphers
@@ -116,7 +124,10 @@ autocfg 1.5.1 (Apache-2.0 OR MIT) | https://github.com/cuviper/autocfg
 av1-grain 0.2.5 (BSD-2-Clause) | https://github.com/rust-av/av1-grain
 avif-serialize 0.8.9 (BSD-3-Clause) | https://github.com/kornelski/avif-serialize
 av-scenechange 0.14.1 (MIT) | https://github.com/rust-av/av-scenechange
+base64 0.13.1 (MIT/Apache-2.0) | https://github.com/marshallpierce/rust-base64
 base64 0.22.1 (MIT OR Apache-2.0) | https://github.com/marshallpierce/rust-base64
+base64 0.23.1 (MIT OR Apache-2.0) | https://github.com/marshallpierce/rust-base64
+base64ct 1.8.3 (Apache-2.0 OR MIT) | https://github.com/RustCrypto/formats
 bincode 1.3.3 (MIT) | https://github.com/servo/bincode
 bit_field 0.10.4 (MIT OR Apache-2.0) | https://github.com/phil-opp/rust-bit-field
 bitflags 1.3.2 (MIT/Apache-2.0) | https://github.com/bitflags/bitflags
@@ -176,6 +187,7 @@ ctor 0.4.3 (Apache-2.0 OR MIT) | https://github.com/mmastrac/rust-ctor
 ctor-proc-macro 0.0.6 (Apache-2.0 OR MIT) | https://github.com/mmastrac/rust-ctor
 data-url 0.3.2 (MIT OR Apache-2.0) | https://github.com/servo/rust-url
 deflate64 0.1.12 (MIT) | https://github.com/anatawa12/deflate64-rs
+der 0.8.3 (Apache-2.0 OR MIT) | https://github.com/RustCrypto/formats
 deranged 0.5.9 (MIT OR Apache-2.0) | https://github.com/jhpratt/deranged
 derive_more 0.99.20 (MIT) | https://github.com/JelteF/derive_more
 digest 0.10.7 (MIT OR Apache-2.0) | https://github.com/RustCrypto/traits
@@ -296,6 +308,7 @@ lazy_static 1.5.1 (MIT OR Apache-2.0) | https://github.com/rust-lang-nursery/laz
 lebe 0.5.3 (BSD-3-Clause) | https://github.com/johannesvollmer/lebe
 libc 0.2.191 (MIT OR Apache-2.0) | https://github.com/rust-lang/libc
 libloading 0.8.9 (ISC) | https://github.com/nagisa/rust_libloading/
+libloading 0.9.1 (ISC) | https://github.com/nagisa/rust_libloading/
 libm 0.2.16 (MIT) | https://github.com/rust-lang/compiler-builtins
 libsqlite3-sys 0.40.0 (MIT) | https://github.com/rusqlite/rusqlite
 litemap 0.8.3 (Unicode-3.0) | https://github.com/unicode-org/icu4x
@@ -311,6 +324,7 @@ lyon_path 1.0.19 (MIT OR Apache-2.0) | https://github.com/nical/lyon
 lyon_tessellation 1.0.23 (MIT OR Apache-2.0) | https://github.com/nical/lyon
 mac 0.1.1 (MIT/Apache-2.0) | https://github.com/reem/rust-mac.git
 matchers 0.2.0 (MIT) | https://github.com/hawkw/matchers
+matrixmultiply 0.3.11 (MIT/Apache-2.0) | https://github.com/bluss/matrixmultiply/
 maybe-rayon 0.1.1 (MIT) | https://github.com/shssoichiro/maybe-rayon
 md-5 0.10.6 (MIT OR Apache-2.0) | https://github.com/RustCrypto/hashes
 memchr 2.8.4 (Unlicense OR MIT) | https://github.com/BurntSushi/memchr
@@ -328,6 +342,8 @@ multiversion_no_op 1.0.0 (Apache-2.0 OR MIT) | https://github.com/hsivonen/multi
 multiversion-macros 0.8.1 (MIT OR Apache-2.0) | https://github.com/calebzulawski/multiversion
 naga 25.0.1 (MIT OR Apache-2.0) | https://github.com/gfx-rs/wgpu/tree/trunk/naga
 nanorand 0.7.0 (Zlib) | https://github.com/Absolucy/nanorand-rs
+native-tls 0.2.18 (MIT OR Apache-2.0) | https://github.com/rust-native-tls/rust-native-tls
+ndarray 0.17.2 (MIT OR Apache-2.0) | https://github.com/rust-ndarray/ndarray
 new_debug_unreachable 1.0.6 (MIT) | https://github.com/mbrubeck/rust-debug-unreachable
 no_std_io2 0.9.4 (Apache-2.0 OR MIT) | https://github.com/wcampbell0x2a/no-std-io2
 nom 7.1.3 (MIT) | https://github.com/Geal/nom
@@ -338,6 +354,7 @@ notify 8.2.2 (CC0-1.0) | https://github.com/notify-rs/notify.git
 notify-types 2.3.1 (MIT OR Apache-2.0) | https://github.com/notify-rs/notify.git
 ntapi 0.4.3 (Apache-2.0 OR MIT) | https://github.com/MSxDOS/ntapi
 nu-ansi-term 0.50.3 (MIT) | https://github.com/nushell/nu-ansi-term
+num-complex 0.4.6 (MIT OR Apache-2.0) | https://github.com/rust-num/num-complex
 num_cpus 1.17.0 (MIT OR Apache-2.0) | https://github.com/seanmonstar/num_cpus
 num-bigint 0.4.8 (MIT OR Apache-2.0) | https://github.com/rust-num/num-bigint
 num-conv 0.2.2 (MIT OR Apache-2.0) | https://github.com/jhpratt/num-conv
@@ -348,11 +365,14 @@ num-traits 0.2.19 (MIT OR Apache-2.0) | https://github.com/rust-num/num-traits
 object 0.39.1 (Apache-2.0 OR MIT) | https://github.com/gimli-rs/object
 once_cell 1.21.4 (MIT OR Apache-2.0) | https://github.com/matklad/once_cell
 once_cell_polyfill 1.70.2 (MIT OR Apache-2.0) | https://github.com/polyfill-rs/once_cell_polyfill
+ort 2.0.0-rc.15 (MIT OR Apache-2.0) | https://github.com/pykeio/ort
+ort-sys 2.0.0-rc.15 (MIT OR Apache-2.0) | https://github.com/pykeio/ort
 parking 2.2.1 (Apache-2.0 OR MIT) | https://github.com/smol-rs/parking
 parking_lot 0.12.5 (MIT OR Apache-2.0) | https://github.com/Amanieu/parking_lot
 parking_lot_core 0.9.12 (MIT OR Apache-2.0) | https://github.com/Amanieu/parking_lot
 paste 1.0.15 (MIT OR Apache-2.0) | https://github.com/dtolnay/paste
 pastey 0.1.1 (MIT OR Apache-2.0) | https://github.com/as1100k/pastey
+pem-rfc7468 1.0.0 (Apache-2.0 OR MIT) | https://github.com/RustCrypto/formats
 percent-encoding 2.3.2 (MIT OR Apache-2.0) | https://github.com/servo/rust-url/
 pico-args 0.5.0 (MIT) | https://github.com/RazrFalcon/pico-args
 pin-project 1.2.0 (Apache-2.0 OR MIT) | https://github.com/taiki-e/pin-project
@@ -394,6 +414,7 @@ rangemap 1.9.0 (MIT/Apache-2.0) | https://github.com/jeffparsons/rangemap
 rav1e 0.8.1 (BSD-2-Clause) | https://github.com/xiph/rav1e/
 ravif 0.13.0 (BSD-3-Clause) | https://github.com/kornelski/cavif-rs
 raw-window-handle 0.6.2 (MIT OR Apache-2.0 OR Zlib) | https://github.com/rust-windowing/raw-window-handle
+rawpointer 0.2.1 (MIT/Apache-2.0) | https://github.com/bluss/rawpointer/
 rayon 1.12.0 (MIT OR Apache-2.0) | https://github.com/rayon-rs/rayon
 rayon-core 1.13.0 (MIT OR Apache-2.0) | https://github.com/rayon-rs/rayon
 ref-cast 1.0.27 (MIT OR Apache-2.0) | https://github.com/dtolnay/ref-cast
@@ -456,6 +477,7 @@ smol 2.0.2 (Apache-2.0 OR MIT) | https://github.com/smol-rs/smol
 socket2 0.6.5 (MIT OR Apache-2.0) | https://github.com/rust-lang/socket2
 spin 0.9.9 (MIT) | https://github.com/mvdnes/spin-rs.git
 spirv 0.3.0+sdk-1.3.268.0 (Apache-2.0) | https://github.com/gfx-rs/rspirv
+spm_precompiled 0.1.4 (Apache-2.0) | https://github.com/huggingface/spm_precompiled
 stable_deref_trait 1.2.1 (MIT OR Apache-2.0) | https://github.com/storyyeller/stable_deref_trait
 stacker 0.1.25 (MIT OR Apache-2.0) | https://github.com/rust-lang/stacker
 stacksafe 0.1.4 (Apache-2.0) | https://github.com/fast/stacksafe
@@ -531,11 +553,15 @@ unicode-ccc 0.4.0 (MIT/Apache-2.0) | https://github.com/RazrFalcon/unicode-ccc
 unicode-ident 1.0.27 ((MIT OR Apache-2.0) AND Unicode-3.0) | https://github.com/dtolnay/unicode-ident
 unicode-properties 0.1.5 ((MIT OR Apache-2.0) AND Unicode-3.0) | https://github.com/unicode-rs/unicode-properties
 unicode-script 0.5.9 (MIT OR Apache-2.0) | https://github.com/unicode-rs/unicode-script
+unicode-segmentation 1.13.3 (MIT OR Apache-2.0) | https://github.com/unicode-rs/unicode-segmentation
 unicode-vo 0.1.0 (MIT/Apache-2.0) | https://github.com/RazrFalcon/unicode-vo
 unicode-width 0.2.3 (MIT OR Apache-2.0) | https://github.com/unicode-rs/unicode-width
 untrusted 0.9.0 (ISC) | https://github.com/briansmith/untrusted
+ureq 3.6.0 (MIT OR Apache-2.0) | https://github.com/algesten/ureq
+ureq-proto 0.7.2 (MIT OR Apache-2.0) | https://github.com/algesten/ureq-proto
 url 2.5.9 (MIT OR Apache-2.0) | https://github.com/servo/rust-url
 usvg 0.45.1 (Apache-2.0 OR MIT) | https://github.com/linebender/resvg
+utf8-zero 0.8.1 (MIT OR Apache-2.0) | https://github.com/algesten/utf8-zero
 utf_types 1.0.0 (Apache-2.0 OR MIT) | https://github.com/hsivonen/utf_types
 utf-8 0.7.6 (MIT OR Apache-2.0) | https://github.com/SimonSapin/rust-utf8
 utf8_iter 1.1.0 (Apache-2.0 OR MIT) | https://github.com/hsivonen/utf8_iter
@@ -545,6 +571,7 @@ v_frame 0.3.9 (BSD-2-Clause) | https://github.com/rust-av/v_frame
 value-bag 1.14.1 (Apache-2.0 OR MIT) | https://github.com/sval-rs/value-bag
 value-bag-serde1 1.14.1 (Apache-2.0 OR MIT) | https://crates.io/crates/value-bag-serde1
 value-bag-sval2 1.14.1 (Apache-2.0 OR MIT) | https://crates.io/crates/value-bag-sval2
+vcpkg 0.2.15 (MIT/Apache-2.0) | https://github.com/mcgoo/vcpkg-rs
 version_check 0.9.5 (MIT/Apache-2.0) | https://github.com/SergioBenitez/version_check
 vswhom 0.1.0 (MIT) | https://github.com/nabijaczleweli/vswhom.rs
 vswhom-sys 0.1.3 (MIT) | https://github.com/nabijaczleweli/vswhom-sys.rs
@@ -622,3 +649,4 @@ zune-jpeg 0.4.21 (MIT OR Apache-2.0 OR Zlib) | https://github.com/etemesi254/zun
 zune-jpeg 0.5.15 (MIT OR Apache-2.0 OR Zlib) | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
 
 SQLite (bundled via libsqlite3-sys) is in the public domain: https://sqlite.org/copyright.html
+Optional semantic search downloads intfloat/multilingual-e5-small (MIT, https://huggingface.co/intfloat/multilingual-e5-small) and ONNX Runtime (MIT, https://github.com/microsoft/onnxruntime) on user opt-in.

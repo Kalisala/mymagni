@@ -10,6 +10,7 @@ chrono.workspace = true
 encoding_rs.workspace = true
 magni-annot = { path = "../magni-annot" }
 magni-core = { path = "../magni-core" }
+magni-embed = { path = "../magni-embed" }
 magni-extract = { path = "../magni-extract" }
 memchr.workspace = true
 memmap2.workspace = true
@@ -21,3 +22,6 @@ roaring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

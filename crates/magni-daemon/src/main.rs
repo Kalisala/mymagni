@@ -142,6 +142,9 @@ async fn main() -> Result<()> {
             })?;
     }
 
+    // K4: background semantic embedding (opt-in folders only; idle otherwise).
+    spawn_semantic_worker(Arc::clone(&state))?;
+
     // Start watchers for any already-indexed mounted volumes.
     if state.watch_enabled {
         for vol in state.index.list_volumes() {
@@ -720,6 +723,37 @@ async fn handle_request(state: Arc<DaemonState>, req: IpcRequest) -> IpcResponse
             })
             .await
         }
+        IpcRequest::Related { path, text, limit } => {
+            blocking(state, move |s| {
+                s.index
+                    .related(path.as_deref(), text.as_deref(), limit)
+                    .map(IpcResponse::Related)
+            })
+            .await
+        }
+        IpcRequest::SemanticStatus => {
+            blocking(state, move |s| Ok(IpcResponse::SemanticStatus(s.index.semantic_status()))).await
+        }
+        IpcRequest::SetSemanticRoot { path, enabled } => {
+            let resp = blocking(Arc::clone(&state), move |s| {
+                s.index
+                    .set_semantic_root(&path, enabled)
+                    .map(IpcResponse::SemanticStatus)
+            })
+            .await;
+            if enabled && !state.index.semantic_model_ready() {
+                spawn_semantic_setup(state);
+            }
+            resp
+        }
+        IpcRequest::SemanticSetup => {
+            if state.index.semantic_model_ready() {
+                IpcResponse::Ack { message: "semantic model already installed".into() }
+            } else {
+                spawn_semantic_setup(state);
+                IpcResponse::Ack { message: "downloading the semantic model".into() }
+            }
+        }
         IpcRequest::Shutdown => {
             state.shutdown_flag.store(true, Ordering::SeqCst);
             state.shutdown_notify.notify_waiters();
@@ -728,6 +762,96 @@ async fn handle_request(state: Arc<DaemonState>, req: IpcRequest) -> IpcResponse
             }
         }
     }
+}
+
+/// One-time, SHA-256-verified download of the embedding model and ONNX Runtime.
+fn spawn_semantic_setup(state: Arc<DaemonState>) {
+    let _ = std::thread::Builder::new()
+        .name("magni-semantic-setup".into())
+        .spawn(move || {
+            info!("downloading semantic model");
+            match state.index.semantic_setup(|_, _| {}) {
+                Ok(()) => info!("semantic model ready"),
+                Err(err) => warn!(error = %err, "semantic model download failed"),
+            }
+        });
+}
+
+/// Embeds queued documents under semantic roots. Throttled so it never competes with the user:
+/// background thread priority (CPU and I/O), one inference thread, ~50% duty cycle, paused on
+/// battery, model unloaded after 2 minutes idle.
+fn spawn_semantic_worker(state: Arc<DaemonState>) -> Result<()> {
+    use std::time::{Duration, Instant};
+    std::thread::Builder::new()
+        .name("magni-semantic".into())
+        .spawn(move || {
+            enter_background_mode();
+            state.index.semantic_reconcile_all();
+            if state.index.semantic_active() && !state.index.semantic_model_ready() {
+                spawn_semantic_setup(Arc::clone(&state));
+            }
+            let mut was_busy = false;
+            while !state.shutdown_flag.load(Ordering::Relaxed) {
+                state.index.semantic_maintenance(Duration::from_secs(120));
+                if state.index.semantic_pending() == 0 {
+                    if was_busy {
+                        info!("semantic indexing caught up");
+                        was_busy = false;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                let paused = state.index.semantic_pause_on_battery() && on_battery();
+                state.index.set_semantic_paused(paused);
+                if paused {
+                    std::thread::sleep(Duration::from_secs(30));
+                    continue;
+                }
+                let t = Instant::now();
+                match state.index.semantic_step(4) {
+                    Ok(step) if step.blocked => std::thread::sleep(Duration::from_secs(5)),
+                    Ok(step) => {
+                        was_busy = true;
+                        if step.files > 0 {
+                            tracing::debug!(files = step.files, passages = step.passages, remaining = step.remaining, "embedded");
+                        }
+                        std::thread::sleep(t.elapsed().min(Duration::from_secs(2)));
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "semantic indexing failed; retrying in 60 s");
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                }
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn enter_background_mode() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    };
+    // SAFETY: pseudo-handle of the calling thread; lowers its CPU, I/O and memory priority.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+}
+
+#[cfg(not(windows))]
+fn enter_background_mode() {}
+
+#[cfg(windows)]
+fn on_battery() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut s: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: plain out-parameter. ACLineStatus: 0 = offline (battery), 1 = online, 255 = unknown.
+    unsafe { GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 0 }
+}
+
+#[cfg(not(windows))]
+fn on_battery() -> bool {
+    false
 }
 
 /// Run an index call on the blocking pool and map errors into `IpcResponse::Error`.

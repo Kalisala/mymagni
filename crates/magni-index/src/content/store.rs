@@ -572,6 +572,13 @@ impl VolumeContentIndex {
         Ok(true)
     }
 
+    /// Extracted text of a rich document from the text cache, if current.
+    pub fn cached_text(&self, rel_path: &str) -> Option<String> {
+        let id = *self.path_to_doc.get(&normalize_key(rel_path))?;
+        let doc = self.doc_meta.get(&id)?;
+        self.text_cache.get(doc.doc_id, doc.size, doc.mtime_ms)
+    }
+
     pub fn remove_file(&mut self, rel_path: &str) -> bool {
         let key = normalize_key(rel_path);
         if let Some(old_id) = self.path_to_doc.remove(&key) {
@@ -833,6 +840,7 @@ impl VolumeContentIndex {
                             name_highlights: Vec::new(),
                             match_count: 0,
                             context_hunks: Vec::new(),
+                            semantic: None,
                         });
                     }
                 };
@@ -866,6 +874,7 @@ impl VolumeContentIndex {
                     name_highlights: Vec::new(),
                     match_count: ver.match_count,
                     context_hunks: ver.hunks,
+                    semantic: None,
                 })
             })
             .collect();
@@ -875,10 +884,14 @@ impl VolumeContentIndex {
 }
 
 fn passes_metadata_filters(doc: &ContentDocMeta, query: &Query) -> bool {
+    passes_filters(&doc.rel_path, doc.size, doc.mtime_ms, query)
+}
+
+/// `ext:` / `kind:` / `in:` / `size:` / `modified:` filters for one file.
+pub(crate) fn passes_filters(rel_path: &str, size: u64, mtime_ms: i64, query: &Query) -> bool {
     let eff_exts = query.effective_extensions();
     if !eff_exts.is_empty() {
-        let ext = doc
-            .rel_path
+        let ext = rel_path
             .rsplit('/')
             .next()
             .and_then(|n| n.rfind('.').map(|d| &n[d + 1..]))
@@ -890,7 +903,7 @@ fn passes_metadata_filters(doc: &ContentDocMeta, query: &Query) -> bool {
     }
 
     if !query.path_filters.is_empty() {
-        let lower = doc.rel_path.to_ascii_lowercase();
+        let lower = rel_path.to_ascii_lowercase();
         for pf in &query.path_filters {
             if !lower.contains(pf) {
                 return false;
@@ -899,18 +912,18 @@ fn passes_metadata_filters(doc: &ContentDocMeta, query: &Query) -> bool {
     }
 
     for sc in &query.size_constraints {
-        if !sc.matches(doc.size) {
+        if !sc.matches(size) {
             return false;
         }
     }
 
     if let Some(after_ms) = query.modified_after_ms {
-        if doc.mtime_ms < after_ms {
+        if mtime_ms < after_ms {
             return false;
         }
     }
     if let Some(before_ms) = query.modified_before_ms {
-        if doc.mtime_ms == 0 || doc.mtime_ms > before_ms {
+        if mtime_ms == 0 || mtime_ms > before_ms {
             return false;
         }
     }

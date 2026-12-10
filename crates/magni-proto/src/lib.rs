@@ -10,9 +10,15 @@
 
 pub mod annotations;
 pub mod links;
+pub mod semantic;
 
 pub use annotations::{
     FileAnnotations, FileNote, Highlight, HighlightInput, ImportMode, ImportStats, SavedSearch,
+};
+
+pub use semantic::{
+    ModelState, RelatedItem, RelatedReason, RelatedResponse, SemanticMatch, SemanticRoot,
+    SemanticStatus,
 };
 
 pub use links::{
@@ -29,13 +35,17 @@ use std::time::Duration;
 /// Protocol version spoken by this client (must match `magni_ipc::PROTO_VERSION` semantics).
 /// v2: `Hello` handshake + K1 link-graph requests.
 /// v3: K3 sidecar annotations (`Annotations`, `SavedSearches`).
-pub const PROTO_VERSION: u32 = 3;
+/// v4: K4 semantic search (`Related`, `SemanticStatus`).
+pub const PROTO_VERSION: u32 = 4;
 
 /// Minimum daemon protocol version that understands link-graph requests.
 pub const MIN_LINKS_PROTO: u32 = 2;
 
 /// Minimum daemon protocol version that understands annotation requests.
 pub const MIN_ANNOTATIONS_PROTO: u32 = 3;
+
+/// Minimum daemon protocol version that understands `Related` / `SemanticStatus`.
+pub const MIN_SEMANTIC_PROTO: u32 = 4;
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
@@ -53,6 +63,9 @@ pub enum ClientRequest {
     ListCollections,
     Annotations { path: PathBuf },
     SavedSearches,
+    /// Files related to `path` (or to free `text`): semantic neighbours ∪ link neighbours.
+    Related { path: Option<PathBuf>, text: Option<String>, limit: usize },
+    SemanticStatus,
 }
 
 /// Responses a client may receive. Variant and field names mirror `magni_ipc::IpcResponse`.
@@ -71,6 +84,8 @@ pub enum ClientResponse {
     Collections(Vec<CollectionInfo>),
     Annotations(FileAnnotations),
     SavedSearches(Vec<SavedSearch>),
+    Related(RelatedResponse),
+    SemanticStatus(SemanticStatus),
 }
 
 #[derive(Debug)]
@@ -230,6 +245,45 @@ impl Client {
         }
     }
 
+    /// Files related to the note at `path`. Needs proto ≥ 4.
+    pub fn related(
+        &self,
+        path: impl Into<PathBuf>,
+        limit: usize,
+    ) -> Result<RelatedResponse, ClientError> {
+        match self.request(&ClientRequest::Related {
+            path: Some(path.into()),
+            text: None,
+            limit,
+        })? {
+            ClientResponse::Related(r) => Ok(r),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Files related to free text (a selection, a draft paragraph). Needs proto ≥ 4.
+    pub fn related_to_text(
+        &self,
+        text: impl Into<String>,
+        limit: usize,
+    ) -> Result<RelatedResponse, ClientError> {
+        match self.request(&ClientRequest::Related {
+            path: None,
+            text: Some(text.into()),
+            limit,
+        })? {
+            ClientResponse::Related(r) => Ok(r),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn semantic_status(&self) -> Result<SemanticStatus, ClientError> {
+        match self.request(&ClientRequest::SemanticStatus)? {
+            ClientResponse::SemanticStatus(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Send one request and read one response. `Error` responses become `ClientError::Server`.
     pub fn request(&self, req: &ClientRequest) -> Result<ClientResponse, ClientError> {
         let mut stream = connect(&self.pipe_name)?;
@@ -339,6 +393,12 @@ mod tests {
             println!("annotations: tags {:?}, file tags {:?}", a.tags, a.file_tags);
             assert!(!a.rel_path.is_empty());
             c.saved_searches().unwrap();
+        }
+        if c.hello().unwrap() >= MIN_SEMANTIC_PROTO {
+            let st = c.semantic_status().unwrap();
+            println!("semantic: model={}, chunks={}", st.model_id, st.total_chunks);
+            let rel = c.related(&note, 5).unwrap();
+            println!("related: {} items (semantic_available={})", rel.items.len(), rel.semantic_available);
         }
     }
 

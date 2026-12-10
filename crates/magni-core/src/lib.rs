@@ -3,6 +3,11 @@ pub mod file;
 /// K1 knowledge-graph types live in `magni-proto` so client apps (MyMD) can share them.
 pub use magni_proto::annotations;
 pub use magni_proto::links;
+pub use magni_proto::semantic;
+pub use semantic::{
+    ModelState, RelatedItem, RelatedReason, RelatedResponse, SemanticMatch, SemanticRoot,
+    SemanticStatus,
+};
 pub use annotations::{
     FileAnnotations, FileNote, Highlight, HighlightInput, ImportMode, ImportStats, SavedSearch,
 };

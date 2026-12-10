@@ -89,8 +89,9 @@ impl Locale {
         let s = self.t();
         match mode {
             QueryMode::Content => s.placeholder_content,
+            QueryMode::Hybrid => s.placeholder_hybrid,
             QueryMode::Regex => s.placeholder_regex,
-            QueryMode::Filename | QueryMode::Hybrid => s.placeholder_filename,
+            QueryMode::Filename => s.placeholder_filename,
         }
     }
 
@@ -502,6 +503,71 @@ impl Locale {
             Self::ZhTw => format!("MyMagni — {total_files} 個檔案 · 即時監控 ({hotkey})"),
         }
     }
+
+    // K4 semantic search strings
+    pub fn semantic_badge(self, similarity: f32, anchor: Option<&str>) -> String {
+        let pct = (similarity.clamp(0.0, 1.0) * 100.0).round() as u32;
+        match anchor {
+            Some(a) if !a.is_empty() => format!("~{pct}% · {a}"),
+            _ => format!("~{pct}%"),
+        }
+    }
+
+    pub fn semantic_preview_banner(
+        self,
+        similarity: f32,
+        line_start: u32,
+        line_end: u32,
+        anchor: Option<&str>,
+    ) -> String {
+        let pct = (similarity.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let loc = if line_end > line_start {
+            format!("L{line_start}–{line_end}")
+        } else {
+            format!("L{line_start}")
+        };
+        match (self, anchor.filter(|a| !a.is_empty())) {
+            (Self::En, Some(a)) => format!("Semantic match · {pct}% · {a} ({loc})"),
+            (Self::En, None) => format!("Semantic match · {pct}% ({loc})"),
+            (Self::ZhTw, Some(a)) => format!("語意相符 · {pct}% · {a} ({loc})"),
+            (Self::ZhTw, None) => format!("語意相符 · {pct}% ({loc})"),
+        }
+    }
+
+    pub fn semantic_downloading(self, done: u64, total: u64) -> String {
+        let done_mb = done as f64 / (1024.0 * 1024.0);
+        let total_mb = total as f64 / (1024.0 * 1024.0);
+        match self {
+            Self::En => format!("Downloading model ({done_mb:.0} / {total_mb:.0} MB)…"),
+            Self::ZhTw => format!("下載模型中（{done_mb:.0} / {total_mb:.0} MB）…"),
+        }
+    }
+
+    pub fn semantic_summary(self, chunks: u64, pending: u64) -> String {
+        match self {
+            Self::En => {
+                if pending > 0 {
+                    format!("{chunks} passages · {pending} pending")
+                } else {
+                    format!("{chunks} passages")
+                }
+            }
+            Self::ZhTw => {
+                if pending > 0 {
+                    format!("{chunks} 個段落 · {pending} 份待處理")
+                } else {
+                    format!("{chunks} 個段落")
+                }
+            }
+        }
+    }
+
+    pub fn toast_semantic_failed(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Semantic search: {err}"),
+            Self::ZhTw => format!("語意搜尋：{err}"),
+        }
+    }
 }
 
 impl FromStr for Locale {
@@ -518,12 +584,14 @@ pub struct Strings {
 
     // Search placeholders
     pub placeholder_content: &'static str,
+    pub placeholder_hybrid: &'static str,
     pub placeholder_regex: &'static str,
     pub placeholder_filename: &'static str,
 
     // Top bar
     pub searching_badge: &'static str,
     pub mode_content: &'static str,
+    pub mode_hybrid: &'static str,
     pub mode_regex: &'static str,
     pub mode_files: &'static str,
     pub about: &'static str,
@@ -609,6 +677,13 @@ pub struct Strings {
     pub badge_offline: &'static str,
     pub btn_reindex: &'static str,
     pub btn_remove: &'static str,
+    pub semantic_on: &'static str,
+    pub semantic_off: &'static str,
+    pub semantic_setup_btn: &'static str,
+    pub semantic_model_missing: &'static str,
+    pub semantic_model_ready: &'static str,
+    pub semantic_model_loaded: &'static str,
+    pub semantic_paused_battery: &'static str,
 
     // Indexing banner
     pub stage_checking_diff: &'static str,
@@ -669,11 +744,13 @@ pub const EN: Strings = Strings {
     window_title: "MyMagni — Ultra-Fast Machine Search",
 
     placeholder_content: "Search file contents (supports IME/Chinese, ext:rs,pdf, in:folder)...",
+    placeholder_hybrid: "Hybrid search: keywords + meaning (e.g. quarterly revenue growth)...",
     placeholder_regex: "Regex search with trigram acceleration (e.g. fn\\s+parse_\\w+)...",
     placeholder_filename: "Instant filename search (e.g. invoice 2026 ext:pdf -draft)...",
 
     searching_badge: "Searching",
     mode_content: "Content",
+    mode_hybrid: "Hybrid",
     mode_regex: "Regex",
     mode_files: "Files",
     about: "About",
@@ -752,6 +829,13 @@ pub const EN: Strings = Strings {
     badge_offline: "Offline",
     btn_reindex: "Re-index",
     btn_remove: "Remove",
+    semantic_on: "Semantic: On",
+    semantic_off: "Semantic",
+    semantic_setup_btn: "Download model (~135 MB)",
+    semantic_model_missing: "Semantic model not installed",
+    semantic_model_ready: "Semantic model ready",
+    semantic_model_loaded: "Semantic model loaded",
+    semantic_paused_battery: "Paused on battery",
 
     stage_checking_diff: "Checking diff...",
     stage_scanning_files: "Scanning files...",
@@ -806,11 +890,13 @@ pub const ZH_TW: Strings = Strings {
     window_title: "MyMagni — 極速本機全文搜尋",
 
     placeholder_content: "搜尋檔案內容（支援中文輸入法、ext:rs,pdf、in:資料夾）...",
+    placeholder_hybrid: "混合搜尋：關鍵字與語意（例如 季度營收成長）...",
     placeholder_regex: "正規表達式搜尋（支援三元組加速，例如 fn\\s+parse_\\w+）...",
     placeholder_filename: "即時檔名搜尋（例如 報表 2026 ext:pdf -草稿）...",
 
     searching_badge: "搜尋中",
     mode_content: "內容",
+    mode_hybrid: "混合",
     mode_regex: "正規",
     mode_files: "檔名",
     about: "關於",
@@ -889,6 +975,13 @@ pub const ZH_TW: Strings = Strings {
     badge_offline: "離線",
     btn_reindex: "重新索引",
     btn_remove: "移除",
+    semantic_on: "語意：開",
+    semantic_off: "語意",
+    semantic_setup_btn: "下載模型 (~135 MB)",
+    semantic_model_missing: "尚未安裝語意模型",
+    semantic_model_ready: "語意模型就緒",
+    semantic_model_loaded: "語意模型已載入",
+    semantic_paused_battery: "電池供電已暫停",
 
     stage_checking_diff: "正在檢查差異...",
     stage_scanning_files: "正在掃描檔案...",

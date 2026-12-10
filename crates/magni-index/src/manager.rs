@@ -46,11 +46,13 @@ pub struct IndexManager {
     data_dir: PathBuf,
     max_content_file_bytes: u64,
     pub(crate) partitions: RwLock<HashMap<VolumeId, VolumePartition>>,
-    content_indices: RwLock<HashMap<VolumeId, VolumeContentIndex>>,
+    pub(crate) content_indices: RwLock<HashMap<VolumeId, VolumeContentIndex>>,
     /// K1 link graph, only for volumes containing at least one note collection.
     pub(crate) links: RwLock<HashMap<VolumeId, VolumeLinkIndex>>,
     /// K3 sidecar annotations (`annotations.sqlite`), opened on first use.
     pub(crate) annotations: Mutex<AnnotState>,
+    /// K4 semantic roots, passage vectors and the (lazily loaded) embedding model.
+    pub(crate) semantic: crate::semantic::Semantic,
 }
 
 impl IndexManager {
@@ -59,6 +61,7 @@ impl IndexManager {
     }
 
     pub fn with_max_content_bytes(data_dir: PathBuf, max_content_file_bytes: u64) -> Self {
+        let semantic = crate::semantic::Semantic::new(&data_dir);
         Self {
             data_dir,
             max_content_file_bytes,
@@ -66,6 +69,7 @@ impl IndexManager {
             content_indices: RwLock::new(HashMap::new()),
             links: RwLock::new(HashMap::new()),
             annotations: Mutex::new(AnnotState::Unopened),
+            semantic,
         }
     }
 
@@ -83,6 +87,7 @@ impl IndexManager {
         }
 
         self.restore_links(&vol_ids);
+        self.semantic_refresh_roots();
 
         // Open existing Tier 2 mmap'd content indices for each loaded volume (near-zero idle RAM).
         let mut content_guard = self.content_indices.write();
@@ -139,6 +144,8 @@ impl IndexManager {
                 part.info.drive_kind = mv.drive_kind;
             }
         }
+        drop(guard);
+        self.semantic_refresh_roots();
     }
 
     /// Mark a volume offline (e.g. before Safe Eject or on unmount) while keeping its index searchable.
@@ -179,6 +186,7 @@ impl IndexManager {
             let _ = std::fs::remove_dir_all(cache_dir);
         }
         self.links.write().remove(volume_id);
+        self.semantic_forget_volume(volume_id);
         let links_file = links::links_path(&self.data_dir, volume_id);
         if links_file.exists() {
             let _ = std::fs::remove_file(links_file);
@@ -196,6 +204,7 @@ impl IndexManager {
                 cidx.save_manifest()?;
             }
         }
+        self.save_semantic(true)?;
         self.save_dirty_links(None)
     }
 
@@ -253,6 +262,10 @@ impl IndexManager {
         }
         if stats.added > 0 || stats.updated > 0 || stats.removed > 0 {
             self.reconcile_annotations(&info.id);
+        }
+        if self.semantic_active() {
+            self.semantic_refresh_roots();
+            self.semantic_reconcile(&info.id);
         }
 
         Ok(stats)
@@ -346,6 +359,7 @@ impl IndexManager {
             drop(cguard);
             self.links_upsert(volume_id, &record, &root);
             self.annot_seen(volume_id, &record, &root);
+            self.semantic_upsert(volume_id, &record);
         }
     }
 
@@ -364,6 +378,7 @@ impl IndexManager {
         }
         self.links_remove(volume_id, rel_path);
         self.annot_gone(volume_id, rel_path, false);
+        self.semantic_remove(volume_id, rel_path, false);
     }
 
     /// Remove an entire directory subtree (dir + all indexed descendants) from both Tier 1 and Tier 2.
@@ -386,6 +401,7 @@ impl IndexManager {
         }
         self.links_remove(volume_id, rel_dir_prefix);
         self.annot_gone(volume_id, rel_dir_prefix, true);
+        self.semantic_remove(volume_id, rel_dir_prefix, true);
         removed_paths.len()
     }
 
@@ -482,11 +498,16 @@ impl IndexManager {
         &self.data_dir
     }
 
+    pub(crate) fn max_content_file_bytes(&self) -> u64 {
+        self.max_content_file_bytes
+    }
+
     /// Execute a multi-volume parallel search across Tier 1 (Filename) or Tier 2 (Content / Regex).
     pub fn search(&self, query: &Query) -> SearchResponse {
         match query.mode {
             QueryMode::Filename => self.search_filename(query),
-            QueryMode::Content | QueryMode::Regex | QueryMode::Hybrid => self.search_content(query),
+            QueryMode::Content | QueryMode::Regex => self.search_content(query),
+            QueryMode::Hybrid => self.search_hybrid(query),
         }
     }
 
@@ -525,7 +546,7 @@ impl IndexManager {
         }
     }
 
-    fn search_content(&self, query: &Query) -> SearchResponse {
+    pub(crate) fn search_content(&self, query: &Query) -> SearchResponse {
         let start = Instant::now();
         let Ok(matcher) = CompiledMatcher::compile(query) else {
             return SearchResponse {
@@ -872,7 +893,7 @@ fn not_in_collection(path: &Path) -> anyhow::Error {
     )
 }
 
-fn sort_hits(hits: &mut [SearchHit], order: SortOrder, prefer_match_count: bool) {
+pub(crate) fn sort_hits(hits: &mut [SearchHit], order: SortOrder, prefer_match_count: bool) {
     match order {
         SortOrder::Relevance => hits.sort_by(|a, b| {
             b.score
@@ -916,7 +937,7 @@ fn sort_hits(hits: &mut [SearchHit], order: SortOrder, prefer_match_count: bool)
     }
 }
 
-fn volume_matches_query(info: &VolumeInfo, query: &Query) -> bool {
+pub(crate) fn volume_matches_query(info: &VolumeInfo, query: &Query) -> bool {
     let online_ok = match query.online_filter {
         OnlineFilter::All => true,
         OnlineFilter::OnlineOnly => info.online,
@@ -1213,6 +1234,129 @@ mod tests {
         assert_eq!(resp_remount.hits.len(), 1);
         assert!(resp_remount.hits[0].online);
         assert!(resp_remount.hits[0].full_path.starts_with("H:"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn hash_embedder_mgr(mgr: &IndexManager) {
+        use magni_embed::{Embedder, HashEmbedder};
+        mgr.set_embedder_factory(
+            "test-hash",
+            64,
+            std::sync::Arc::new(|| Ok(std::sync::Arc::new(HashEmbedder { dim: 64 }) as std::sync::Arc<dyn Embedder>)),
+        );
+    }
+
+    #[test]
+    fn semantic_roots_hybrid_related_live_updates_and_persistence() {
+        use magni_core::{QueryMode, RelatedReason};
+        let tmp = std::env::temp_dir().join(format!(
+            "mymagni-sem-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let root = tmp.join("data_root");
+        let vault = root.join("Vault");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(root.join("Outside")).unwrap();
+        std::fs::write(
+            vault.join("Cats.md"),
+            "# Cats\nThe cat sleeps on the sofa all afternoon.\n\n## Food\nCats eat fish and chicken.\n",
+        )
+        .unwrap();
+        std::fs::write(vault.join("Dogs.md"), "# Dogs\nThe dog plays fetch in the park. See [[Cats]].\n").unwrap();
+        std::fs::write(vault.join("Budget.md"), "# Budget\nQuarterly revenue and expenses review.\n").unwrap();
+        std::fs::write(vault.join("tool.rs"), "fn cat_sleeps_sofa() {}\n").unwrap();
+        std::fs::write(vault.join(".obsidian/workspace.md"), "cat sofa").unwrap();
+        std::fs::write(root.join("Outside/sofa.txt"), "cat sleeps sofa afternoon").unwrap();
+
+        let data = tmp.join("data");
+        let mgr = IndexManager::new(data.clone());
+        hash_embedder_mgr(&mgr);
+        let vol = folder_volume(&root);
+        let mut records = Vec::new();
+        walk(&root, &root, &mut records);
+        mgr.upsert_volume_scan(vol.clone(), records, true).unwrap();
+        mgr.index_volume_links(&vol.id).unwrap();
+
+        assert!(!mgr.semantic_active());
+        assert!(mgr.set_semantic_root(&tmp.join("elsewhere"), true).is_err(), "must be indexed");
+        let st = mgr.set_semantic_root(&vault, true).unwrap();
+        assert_eq!(st.roots.len(), 1);
+        assert_eq!(st.roots[0].pending, 3, "prose only: no code, no app folders, nothing outside");
+
+        let step = mgr.semantic_step(10).unwrap();
+        assert_eq!((step.files, step.remaining), (3, 0));
+        assert!(step.passages >= 4, "{step:?}");
+
+        let hits = mgr.semantic_search("cat sleeps sofa afternoon", 5, None).unwrap();
+        assert_eq!(hits[0].1.rel_path, "Vault/Cats.md");
+        assert_eq!((hits[0].1.line_start, hits[0].1.anchor.as_deref()), (1, Some("Cats")));
+        let food = mgr.semantic_search("fish chicken", 5, None).unwrap();
+        assert_eq!((food[0].1.line_start, food[0].1.anchor.as_deref()), (4, Some("Food")), "cites the section");
+
+        // Hybrid: no content index here, so the semantic side supplies hits with excerpts.
+        let q = Query {
+            raw: "sofa afternoon".into(),
+            mode: QueryMode::Hybrid,
+            terms: vec!["sofa".into(), "afternoon".into()],
+            limit: 10,
+            ..Default::default()
+        };
+        let resp = mgr.search(&q);
+        assert_eq!(resp.hits[0].file_name, "Cats.md");
+        let sm = resp.hits[0].semantic.as_ref().unwrap();
+        assert_eq!(sm.anchor.as_deref(), Some("Cats"));
+        assert!(resp.hits[0].context_hunks[0].lines[0].text.contains("Cats"));
+        // Filters apply to semantic hits too.
+        let q_ext = Query { extensions: vec!["txt".into()], ..q.clone() };
+        assert!(mgr.search(&q_ext).hits.is_empty());
+
+        // Related: Dogs links to Cats (backlink) even though the topics differ.
+        let rel = mgr.related(Some(&vault.join("Cats.md")), None, 10).unwrap();
+        assert!(rel.semantic_available);
+        assert!(rel.items.iter().all(|i| !i.rel_path.ends_with("Cats.md")), "never itself");
+        let dogs = rel.items.iter().find(|i| i.rel_path.ends_with("Dogs.md")).unwrap();
+        assert!(dogs.reasons.contains(&RelatedReason::LinkedFrom), "{:?}", dogs.reasons);
+        assert!(dogs.reasons.contains(&RelatedReason::Similar));
+        assert_eq!(rel.items[0].rel_path, "Vault/Dogs.md", "similar + linked ranks first");
+        let rel_text = mgr.related(None, Some("fish and chicken"), 3).unwrap();
+        assert_eq!(rel_text.items[0].rel_path, "Vault/Cats.md");
+        assert!(rel_text.items[0].snippet.as_deref().unwrap().contains("fish"));
+        // A note outside the roots is embedded on demand.
+        let out = mgr.related(Some(&root.join("Outside/sofa.txt")), None, 3).unwrap();
+        assert_eq!(out.items[0].rel_path, "Vault/Cats.md");
+
+        // Live edit: re-embedded; delete: gone.
+        std::fs::write(vault.join("Budget.md"), "# Budget\nThe cat budget: sofa and fish.\n").unwrap();
+        let md = std::fs::metadata(vault.join("Budget.md")).unwrap();
+        mgr.upsert_file(&vol.id, FileRecord { rel_path: "Vault/Budget.md".into(), size: md.len(), mtime_ms: 99, is_dir: false });
+        assert_eq!(mgr.semantic_pending(), 1);
+        mgr.semantic_step(10).unwrap();
+        mgr.remove_file(&vol.id, "Vault/Dogs.md");
+        let hits = mgr.semantic_search("dog plays fetch park", 5, None).unwrap();
+        assert!(hits.iter().all(|h| h.1.rel_path != "Vault/Dogs.md"));
+
+        // Persistence: a fresh manager finds everything current (nothing re-embedded).
+        mgr.persist_volume(&vol.id).unwrap();
+        mgr.flush_all().unwrap();
+        drop(mgr);
+        let mgr = IndexManager::new(data.clone());
+        hash_embedder_mgr(&mgr);
+        mgr.load_from_disk().unwrap();
+        mgr.semantic_reconcile_all();
+        assert_eq!(mgr.semantic_pending(), 0);
+        let st = mgr.semantic_status();
+        assert_eq!(st.roots[0].files, 2);
+        assert!(st.vector_bytes > 0);
+        let hits = mgr.semantic_search("budget sofa fish", 5, None).unwrap();
+        assert_eq!(hits[0].1.rel_path, "Vault/Budget.md");
+
+        // Disable: vectors for the folder are dropped.
+        let st = mgr.set_semantic_root(&vault, false).unwrap();
+        assert!(st.roots.is_empty() && st.total_chunks == 0, "{st:?}");
+        assert!(!mgr.semantic_active());
+        let resp = mgr.search(&q);
+        assert!(resp.hits.iter().all(|h| h.semantic.is_none()), "hybrid falls back to lexical");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
