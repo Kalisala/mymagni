@@ -8,7 +8,12 @@
 //!
 //! This crate is vendored verbatim into MyMD (`vendor/magni-proto`); keep it standalone.
 
+pub mod annotations;
 pub mod links;
+
+pub use annotations::{
+    FileAnnotations, FileNote, Highlight, HighlightInput, ImportMode, ImportStats, SavedSearch,
+};
 
 pub use links::{
     Backlink, BacklinksResponse, CollectionInfo, CollectionKind, LinkCompletion, LinkKind,
@@ -23,10 +28,14 @@ use std::time::Duration;
 
 /// Protocol version spoken by this client (must match `magni_ipc::PROTO_VERSION` semantics).
 /// v2: `Hello` handshake + K1 link-graph requests.
-pub const PROTO_VERSION: u32 = 2;
+/// v3: K3 sidecar annotations (`Annotations`, `SavedSearches`).
+pub const PROTO_VERSION: u32 = 3;
 
 /// Minimum daemon protocol version that understands link-graph requests.
 pub const MIN_LINKS_PROTO: u32 = 2;
+
+/// Minimum daemon protocol version that understands annotation requests.
+pub const MIN_ANNOTATIONS_PROTO: u32 = 3;
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
@@ -42,6 +51,8 @@ pub enum ClientRequest {
     Tags { scope: Option<PathBuf> },
     ByTag { tag: String, scope: Option<PathBuf> },
     ListCollections,
+    Annotations { path: PathBuf },
+    SavedSearches,
 }
 
 /// Responses a client may receive. Variant and field names mirror `magni_ipc::IpcResponse`.
@@ -58,6 +69,8 @@ pub enum ClientResponse {
     Tags(Vec<TagCount>),
     Notes(Vec<String>),
     Collections(Vec<CollectionInfo>),
+    Annotations(FileAnnotations),
+    SavedSearches(Vec<SavedSearch>),
 }
 
 #[derive(Debug)]
@@ -202,6 +215,21 @@ impl Client {
         }
     }
 
+    /// Sidecar annotations (user tags, note, highlights) plus the file's own tags. Needs proto ≥ 3.
+    pub fn annotations(&self, path: impl Into<PathBuf>) -> Result<FileAnnotations, ClientError> {
+        match self.request(&ClientRequest::Annotations { path: path.into() })? {
+            ClientResponse::Annotations(a) => Ok(a),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn saved_searches(&self) -> Result<Vec<SavedSearch>, ClientError> {
+        match self.request(&ClientRequest::SavedSearches)? {
+            ClientResponse::SavedSearches(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Send one request and read one response. `Error` responses become `ClientError::Server`.
     pub fn request(&self, req: &ClientRequest) -> Result<ClientResponse, ClientError> {
         let mut stream = connect(&self.pipe_name)?;
@@ -306,6 +334,12 @@ mod tests {
         println!("resolve Notebook: {t:?}");
         assert!(matches!(t, LinkTarget::Resolved { .. }));
         assert!(matches!(c.backlinks("Z:/nowhere/x.md"), Err(ClientError::Server(_))));
+        if c.hello().unwrap() >= MIN_ANNOTATIONS_PROTO {
+            let a = c.annotations(&note).unwrap();
+            println!("annotations: tags {:?}, file tags {:?}", a.tags, a.file_tags);
+            assert!(!a.rel_path.is_empty());
+            c.saved_searches().unwrap();
+        }
     }
 
     #[test]

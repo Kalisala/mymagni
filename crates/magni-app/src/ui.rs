@@ -1,15 +1,16 @@
 use crate::assets::logo_image;
 use crate::backend::{
-    BackendEvent, IndexingStage, PreviewNote, SearchBackend, find_mymd, first_match_line,
-    is_markdown_path, open_hit_path, open_path_default, reveal_in_file_manager,
+    AnnotOp, BackendEvent, IndexingStage, PreviewNote, SearchBackend, find_mymd,
+    first_match_line, is_markdown_path, open_hit_path, open_path_default, reveal_in_file_manager,
 };
+use crate::textfield::TextField;
 use crate::i18n::Locale;
 use crate::prefs::UiPrefs;
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::tray::{TrayEvent, TrayHandle};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use gpui::{
-    App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
     HighlightStyle, Image, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, PathPromptOptions, Pixels, Point, ScrollStrategy,
@@ -18,7 +19,7 @@ use gpui::{
     percentage, point, prelude::*, px, relative, rgb, rgba, size, svg, uniform_list,
 };
 use magni_core::{
-    FileCategory, MagniConfig, OnlineFilter, Query, QueryMode, SearchHit, SizeConstraint,
+    FileAnnotations, FileCategory, MagniConfig, OnlineFilter, Query, QueryMode, SearchHit, SizeConstraint,
     SortOrder, TypeFilter, VolumeInfo,
 };
 use magni_index::IndexStatus;
@@ -204,13 +205,15 @@ pub struct MagniAppView {
     pending_focus: bool,
     titlebar_theme_synced: bool,
     logo_image: Arc<Image>,
-    // Native IME-aware text state
-    query_text: String,
-    selected_range: Range<usize>,
-    selection_reversed: bool,
-    marked_range: Option<Range<usize>>,
-    last_layout: Option<ShapedLine>,
-    last_bounds: Option<Bounds<Pixels>>,
+    // Native IME-aware text inputs; key / IME input goes to `active_input`.
+    query: TextField,
+    tag_input: TextField,
+    note_input: TextField,
+    active_input: InputTarget,
+    // K3 annotations of the selected file
+    annotations: Option<FileAnnotations>,
+    /// Path of the file whose note is being edited, with the note text when editing began.
+    editing_note: Option<(String, String)>,
     // Resizable split pane state
     left_pane_width: f32,
     resizing_splitter: bool,
@@ -277,7 +280,6 @@ impl MagniAppView {
         .detach();
 
         let query_text = initial_query.unwrap_or_default();
-        let end = query_text.len();
 
         let tpn_lines: Arc<Vec<String>> = Arc::new(
             THIRD_PARTY_NOTICES_TEXT
@@ -297,12 +299,12 @@ impl MagniAppView {
             pending_focus: false,
             titlebar_theme_synced: false,
             logo_image: logo_image(),
-            query_text,
-            selected_range: end..end,
-            selection_reversed: false,
-            marked_range: None,
-            last_layout: None,
-            last_bounds: None,
+            query: TextField::new(query_text),
+            tag_input: TextField::default(),
+            note_input: TextField::default(),
+            active_input: InputTarget::Query,
+            annotations: None,
+            editing_note: None,
             left_pane_width: 470.0,
             resizing_splitter: false,
             mode: QueryMode::Content,
@@ -343,7 +345,7 @@ impl MagniAppView {
             tpn_scroll: UniformListScrollHandle::new(),
         };
 
-        if !view.query_text.is_empty() {
+        if !view.query.text.is_empty() {
             view.trigger_search();
         }
         view
@@ -408,11 +410,8 @@ impl MagniAppView {
             TrayEvent::SetQueryAndShow(query) => {
                 self.open_dropdown = None;
                 self.show_about_modal = false;
-                let end = query.len();
-                self.query_text = query;
-                self.selected_range = end..end;
-                self.selection_reversed = false;
-                self.marked_range = None;
+                self.query.set_text(query);
+                self.active_input = InputTarget::Query;
                 self.trigger_search();
                 self.pending_focus = true;
                 cx.notify();
@@ -457,11 +456,35 @@ impl MagniAppView {
         }
     }
 
-    fn cursor_offset(&self) -> usize {
-        if self.selection_reversed {
-            self.selected_range.start
-        } else {
-            self.selected_range.end
+    fn field(&self) -> &TextField {
+        self.field_for(self.active_input)
+    }
+
+    fn field_mut(&mut self) -> &mut TextField {
+        self.field_for_mut(self.active_input)
+    }
+
+    fn field_for(&self, target: InputTarget) -> &TextField {
+        match target {
+            InputTarget::Query => &self.query,
+            InputTarget::Tag => &self.tag_input,
+            InputTarget::Note => &self.note_input,
+        }
+    }
+
+    fn field_for_mut(&mut self, target: InputTarget) -> &mut TextField {
+        match target {
+            InputTarget::Query => &mut self.query,
+            InputTarget::Tag => &mut self.tag_input,
+            InputTarget::Note => &mut self.note_input,
+        }
+    }
+
+    fn placeholder_for(&self, target: InputTarget) -> &'static str {
+        match target {
+            InputTarget::Query => self.placeholder_text(),
+            InputTarget::Tag => self.locale.t().annot_tag_placeholder,
+            InputTarget::Note => self.locale.t().annot_note_placeholder,
         }
     }
 
@@ -469,76 +492,17 @@ impl MagniAppView {
         self.locale.placeholder(self.mode)
     }
 
-    fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for ch in self.query_text.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-        utf8_offset
-    }
-
-    fn offset_to_utf16(&self, offset: usize) -> usize {
-        let mut utf16_offset = 0;
-        let mut utf8_count = 0;
-        for ch in self.query_text.chars() {
-            if utf8_count >= offset {
-                break;
-            }
-            utf8_count += ch.len_utf8();
-            utf16_offset += ch.len_utf16();
-        }
-        utf16_offset
-    }
-
-    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
-    }
-
-    fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
-    }
-
-    fn move_cursor_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let clamped = clamp_char_boundary(&self.query_text, offset);
-        self.selected_range = clamped..clamped;
-        self.selection_reversed = false;
-        cx.notify();
-    }
-
-    fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let clamped = clamp_char_boundary(&self.query_text, offset);
-        if self.selection_reversed {
-            self.selected_range.start = clamped;
-        } else {
-            self.selected_range.end = clamped;
-        }
-        if self.selected_range.end < self.selected_range.start {
-            self.selection_reversed = !self.selection_reversed;
-            self.selected_range = self.selected_range.end..self.selected_range.start;
+    /// After an edit of the active input: the search box re-runs the search.
+    fn after_edit(&mut self, changed: bool, cx: &mut Context<Self>) {
+        if changed && self.active_input == InputTarget::Query {
+            self.trigger_search();
         }
         cx.notify();
     }
 
-    fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
-        if self.query_text.is_empty() {
-            return 0;
-        }
-        let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref())
-        else {
-            return self.query_text.len();
-        };
-        if position.x <= bounds.left() {
-            return 0;
-        }
-        if position.x >= bounds.right() {
-            return self.query_text.len();
-        }
-        line.closest_index_for_x(position.x - bounds.left())
+    fn focus_input(&mut self, target: InputTarget, window: &mut Window) {
+        self.active_input = target;
+        window.focus(&self.focus_handle);
     }
 
     fn on_input_mouse_down(
@@ -547,26 +511,142 @@ impl MagniAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
-        let offset = self.index_for_mouse_position(event.position);
-        if event.click_count >= 2 {
-            self.selected_range = 0..self.query_text.len();
-            self.selection_reversed = false;
-            cx.notify();
-        } else if event.modifiers.shift {
-            self.select_to(offset, cx);
-        } else {
-            self.move_cursor_to(offset, cx);
-        }
+        self.focus_input(InputTarget::Query, window);
+        self.query
+            .mouse_down(event.position, event.click_count, event.modifiers.shift);
+        cx.notify();
+    }
+
+    fn on_tag_input_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_input(InputTarget::Tag, window);
+        self.tag_input
+            .mouse_down(event.position, event.click_count, event.modifiers.shift);
+        cx.notify();
+    }
+
+    fn on_note_input_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_input(InputTarget::Note, window);
+        self.note_input
+            .mouse_down(event.position, event.click_count, event.modifiers.shift);
+        cx.notify();
     }
 
     fn clear_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.query_text.clear();
-        self.selected_range = 0..0;
-        self.selection_reversed = false;
-        self.marked_range = None;
+        self.query.clear();
         self.trigger_search();
-        window.focus(&self.focus_handle);
+        self.focus_input(InputTarget::Query, window);
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- K3 annotations
+
+    /// The selected hit, if it is a file annotations can be written to.
+    fn annot_target_path(&self) -> Option<String> {
+        self.hits
+            .get(self.selected_idx)
+            .filter(|h| h.online && !h.is_dir)
+            .map(|h| h.full_path.clone())
+    }
+
+    /// Selection moved: finish in-progress edits for the previous file, load the new one's.
+    fn sync_annotations_to_selection(&mut self) {
+        let current = self
+            .hits
+            .get(self.selected_idx)
+            .filter(|h| !h.is_dir)
+            .map(|h| h.full_path.clone());
+        let shown = self.annotations.as_ref().map(|a| a.full_path.clone());
+        let same = matches!((&current, &shown), (Some(c), Some(s)) if c.eq_ignore_ascii_case(s));
+        if same {
+            return;
+        }
+        // An unsaved note edit is saved, never silently dropped.
+        if let Some((path, original)) = self.editing_note.take() {
+            let body = self.note_input.text.replace('↵', "\n");
+            if body != original {
+                self.backend.annotate(
+                    path,
+                    AnnotOp::SetNote((!body.trim().is_empty()).then_some(body)),
+                );
+            }
+        }
+        self.note_input.clear();
+        self.tag_input.clear();
+        self.active_input = InputTarget::Query;
+        self.annotations = None;
+        if let Some(path) = current {
+            self.backend.annotate(path, AnnotOp::Load);
+        }
+    }
+
+    fn commit_tag_input(&mut self, cx: &mut Context<Self>) {
+        let raw = std::mem::take(&mut self.tag_input.text);
+        self.tag_input.clear();
+        let tags: Vec<String> = raw
+            .split([',', '，'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .collect();
+        if let (false, Some(path)) = (tags.is_empty(), self.annot_target_path()) {
+            self.backend.annotate(path, AnnotOp::AddTags(tags));
+        }
+        cx.notify();
+    }
+
+    fn remove_tag(&mut self, tag: String, cx: &mut Context<Self>) {
+        if let Some(path) = self.annot_target_path() {
+            self.backend.annotate(path, AnnotOp::RemoveTags(vec![tag]));
+        }
+        cx.notify();
+    }
+
+    fn start_note_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.annot_target_path() else {
+            return;
+        };
+        let original = self
+            .annotations
+            .as_ref()
+            .and_then(|a| a.note.as_ref())
+            .map(|n| n.body.replace("\r\n", "\n"))
+            .unwrap_or_default();
+        self.note_input.set_text(original.replace('\n', "↵"));
+        self.editing_note = Some((path, original));
+        self.focus_input(InputTarget::Note, window);
+        cx.notify();
+    }
+
+    fn commit_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, original)) = self.editing_note.take() {
+            let body = self.note_input.text.replace('↵', "\n");
+            if body != original {
+                self.backend.annotate(
+                    path,
+                    AnnotOp::SetNote((!body.trim().is_empty()).then_some(body)),
+                );
+            }
+        }
+        self.note_input.clear();
+        self.focus_input(InputTarget::Query, window);
+        cx.notify();
+    }
+
+    fn cancel_aux_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tag_input.clear();
+        self.note_input.clear();
+        self.editing_note = None;
+        self.focus_input(InputTarget::Query, window);
         cx.notify();
     }
 
@@ -653,6 +733,31 @@ impl MagniAppView {
                 self.preview_note = note;
                 cx.notify();
             }
+            BackendEvent::Annotations {
+                full_path,
+                mutation,
+                result,
+            } => {
+                let current = self
+                    .hits
+                    .get(self.selected_idx)
+                    .is_some_and(|h| h.full_path.eq_ignore_ascii_case(&full_path));
+                match result {
+                    Ok(mut a) if current => {
+                        // Keep the hit's spelling so selection comparisons stay stable.
+                        a.full_path = full_path;
+                        self.annotations = Some(a);
+                    }
+                    Ok(_) => {}
+                    Err(err) if mutation => {
+                        self.toast_msg = Some(format!("{}: {err}", self.locale.t().annot_failed));
+                    }
+                    Err(err) => {
+                        tracing::debug!(path = %full_path, error = %err, "annotations unavailable");
+                    }
+                }
+                cx.notify();
+            }
             BackendEvent::IndexingStarted { path } => {
                 let folder_name = path
                     .file_name()
@@ -723,7 +828,7 @@ impl MagniAppView {
                         )
                     }
                 });
-                if !self.query_text.trim().is_empty() {
+                if !self.query.text.trim().is_empty() {
                     self.trigger_search();
                 }
                 cx.notify();
@@ -733,14 +838,14 @@ impl MagniAppView {
                     Some(err) => self.locale.toast_remove_failed(&err),
                     None => self.locale.toast_volume_removed(&volume_id.to_string()),
                 });
-                if !self.query_text.trim().is_empty() || self.active_filter_count() > 0 {
+                if !self.query.text.trim().is_empty() || self.active_filter_count() > 0 {
                     self.trigger_search();
                 }
                 cx.notify();
             }
             BackendEvent::LiveChangesApplied { changes } => {
                 self.toast_msg = Some(self.locale.toast_live_changes(changes));
-                if !self.query_text.trim().is_empty() || self.active_filter_count() > 0 {
+                if !self.query.text.trim().is_empty() || self.active_filter_count() > 0 {
                     self.trigger_search();
                 }
                 cx.notify();
@@ -815,7 +920,7 @@ impl MagniAppView {
     }
 
     fn build_query(&self) -> Query {
-        let raw = self.query_text.trim();
+        let raw = self.query.text.trim();
         let has_ui_filters = self.file_category != FileCategory::All
             || self.folders_only
             || self.date_preset != DatePreset::Any
@@ -884,7 +989,7 @@ impl MagniAppView {
 
     fn trigger_search(&mut self) {
         let q = self.build_query();
-        let has_query = !self.query_text.trim().is_empty()
+        let has_query = !self.query.text.trim().is_empty()
             || q.has_filters()
             || self.sort_order != SortOrder::Relevance;
         if !has_query {
@@ -903,6 +1008,7 @@ impl MagniAppView {
     }
 
     fn request_selected_preview(&mut self) {
+        self.sync_annotations_to_selection();
         let Some(hit) = self.hits.get(self.selected_idx) else {
             self.preview_path = None;
             self.preview_lines.clear();
@@ -1073,41 +1179,40 @@ impl MagniAppView {
         }
     }
 
-    fn delete_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
-        if range.start >= range.end || range.end > self.query_text.len() {
-            return;
-        }
-        self.query_text.replace_range(range.clone(), "");
-        self.selected_range = range.start..range.start;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        self.trigger_search();
-        cx.notify();
-    }
-
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked_range.is_some() {
+        if self.field().is_composing() {
             return;
         }
 
         let ks = &event.keystroke;
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
+        let target = self.active_input;
+        let aux = target != InputTarget::Query;
         self.toast_msg = None;
 
         match ks.key.as_str() {
-            "down" => {
+            "down" if !aux => {
                 if !self.hits.is_empty() && self.selected_idx + 1 < self.hits.len() {
                     self.select_index(self.selected_idx + 1, cx);
                 }
             }
-            "up" => {
+            "up" if !aux => {
                 if self.selected_idx > 0 {
                     self.select_index(self.selected_idx - 1, cx);
                 }
             }
-            "tab" => {
+            "tab" if !aux => {
                 self.cycle_mode(cx);
+            }
+            "enter" if target == InputTarget::Tag => self.commit_tag_input(cx),
+            "enter" if target == InputTarget::Note => {
+                if shift {
+                    self.note_input.replace_text_in_range(None, "↵");
+                    cx.notify();
+                } else {
+                    self.commit_note(window, cx);
+                }
             }
             "enter" => {
                 if let Some(hit) = self.hits.get(self.selected_idx) {
@@ -1121,12 +1226,13 @@ impl MagniAppView {
                     }
                 }
             }
+            "escape" if aux => self.cancel_aux_input(window, cx),
             "escape" => {
                 if self.show_about_modal {
                     self.close_about_modal(cx);
                 } else if self.open_dropdown.is_some() {
                     self.close_dropdown(cx);
-                } else if !self.query_text.is_empty() {
+                } else if !self.query.text.is_empty() {
                     self.clear_query(window, cx);
                 } else {
                     // Hide cleanly to the system tray (live watchers stay active!)
@@ -1137,112 +1243,77 @@ impl MagniAppView {
                 self.quit_app(cx);
             }
             "backspace" => {
-                if !self.selected_range.is_empty() {
-                    self.delete_range(self.selected_range.clone(), cx);
-                } else {
-                    let cursor = self.cursor_offset();
-                    if cursor > 0 {
-                        let start = if ctrl {
-                            let before = &self.query_text[..cursor];
-                            let trimmed_end = before.trim_end().len();
-                            before[..trimmed_end]
-                                .rfind(char::is_whitespace)
-                                .map(|i| i + 1)
-                                .unwrap_or(0)
-                        } else {
-                            prev_char_boundary(&self.query_text, cursor)
-                        };
-                        self.delete_range(start..cursor, cx);
-                    }
-                }
+                let changed = self.field_mut().backspace(ctrl);
+                self.after_edit(changed, cx);
             }
             "delete" => {
-                if !self.selected_range.is_empty() {
-                    self.delete_range(self.selected_range.clone(), cx);
-                } else {
-                    let cursor = self.cursor_offset();
-                    if cursor < self.query_text.len() {
-                        let end = next_char_boundary(&self.query_text, cursor);
-                        self.delete_range(cursor..end, cx);
-                    }
-                }
+                let changed = self.field_mut().delete_forward();
+                self.after_edit(changed, cx);
             }
             "left" => {
-                if shift {
-                    let prev = prev_char_boundary(&self.query_text, self.cursor_offset());
-                    self.select_to(prev, cx);
-                } else if self.selected_range.is_empty() {
-                    let prev = prev_char_boundary(&self.query_text, self.cursor_offset());
-                    self.move_cursor_to(prev, cx);
-                } else {
-                    self.move_cursor_to(self.selected_range.start, cx);
-                }
+                self.field_mut().left(shift);
+                cx.notify();
             }
             "right" => {
-                if shift {
-                    let next = next_char_boundary(&self.query_text, self.cursor_offset());
-                    self.select_to(next, cx);
-                } else if self.selected_range.is_empty() {
-                    let next = next_char_boundary(&self.query_text, self.cursor_offset());
-                    self.move_cursor_to(next, cx);
-                } else {
-                    self.move_cursor_to(self.selected_range.end, cx);
-                }
+                self.field_mut().right(shift);
+                cx.notify();
             }
             "home" => {
-                if shift {
-                    self.select_to(0, cx);
-                } else {
-                    self.move_cursor_to(0, cx);
-                }
+                self.field_mut().home(shift);
+                cx.notify();
             }
             "end" => {
-                let end = self.query_text.len();
-                if shift {
-                    self.select_to(end, cx);
-                } else {
-                    self.move_cursor_to(end, cx);
-                }
+                self.field_mut().end(shift);
+                cx.notify();
             }
             "a" if ctrl => {
-                self.selected_range = 0..self.query_text.len();
-                self.selection_reversed = false;
+                self.field_mut().select_all();
                 cx.notify();
             }
             "v" if ctrl => {
                 if let Some(item) = cx.read_from_clipboard() {
                     if let Some(pasted) = item.text() {
-                        let clean = pasted.replace(['\r', '\n'], " ");
-                        self.replace_text_in_range(None, &clean, window, cx);
+                        let clean = if target == InputTarget::Note {
+                            pasted.replace("\r\n", "\n").replace(['\r', '\n'], "↵")
+                        } else {
+                            pasted.replace(['\r', '\n'], " ")
+                        };
+                        self.field_mut().replace_text_in_range(None, &clean);
+                        self.after_edit(true, cx);
                     }
                 }
             }
             "x" if ctrl => {
-                if !self.selected_range.is_empty() {
-                    let text = self.query_text[self.selected_range.clone()].to_string();
+                if let Some(text) = self.field().selected_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.delete_range(self.selected_range.clone(), cx);
+                    let range = self.field().selected_range.clone();
+                    let changed = self.field_mut().delete_range(range);
+                    self.after_edit(changed, cx);
                 }
             }
-            "c" if ctrl && shift => {
+            "c" if ctrl && shift && !aux => {
                 self.copy_selected_path(cx);
             }
             "c" if ctrl => {
-                if !self.selected_range.is_empty() {
-                    let text = self.query_text[self.selected_range.clone()].to_string();
+                if let Some(text) = self.field().selected_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                } else {
+                } else if !aux {
                     self.copy_selected_path(cx);
                 }
             }
-            "c" if ks.modifiers.alt => {
+            "c" if ks.modifiers.alt && !aux => {
                 self.copy_selected_path(cx);
             }
-            "o" if ctrl => {
+            "o" if ctrl && !aux => {
                 self.toggle_online_only(cx);
             }
             "u" if ctrl => {
-                self.clear_query(window, cx);
+                if aux {
+                    self.field_mut().clear();
+                    cx.notify();
+                } else {
+                    self.clear_query(window, cx);
+                }
             }
             _ => {}
         }
@@ -1282,7 +1353,7 @@ impl MagniAppView {
                 .child(label)
         };
 
-        let has_query = !self.query_text.is_empty();
+        let has_query = !self.query.text.is_empty();
         let active_filters = self.active_filter_count();
         let folder_count = self.volumes.len();
         let indexing_pct = self.indexing_progress.as_ref().and_then(|prog| {
@@ -1385,7 +1456,10 @@ impl MagniAppView {
                                 MouseButton::Left,
                                 cx.listener(Self::on_input_mouse_down),
                             )
-                            .child(SearchInputElement { view: cx.entity() }),
+                            .child(TextInputElement {
+                                view: cx.entity(),
+                                target: InputTarget::Query,
+                            }),
                     )
                     // Live "Searching..." animated SVG spinner inside textbox
                     .when(self.is_searching, |el| {
@@ -2958,7 +3032,7 @@ impl MagniAppView {
                                 loc.indexing_path(&prog.path.display().to_string())
                             } else if total_indexed == 0 {
                                 s.no_folders_indexed.to_string()
-                            } else if self.query_text.trim().is_empty() {
+                            } else if self.query.text.trim().is_empty() {
                                 loc.ready_files_hint(total_indexed)
                             } else {
                                 s.no_matches_found.to_string()
@@ -3399,6 +3473,7 @@ impl MagniAppView {
                                         ),
                                 ),
                         )
+                        .children(self.render_annotations(hit, cx))
                         .child(
                             div()
                                 .id("preview-scroll")
@@ -3412,6 +3487,243 @@ impl MagniAppView {
                         .into_any_element()
                 }
             })
+    }
+
+    /// K3: tag chips, tag input and the file note, under the preview header.
+    fn render_annotations(&self, hit: &SearchHit, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if hit.is_dir {
+            return None;
+        }
+        let p = self.palette();
+        let s = self.locale.t();
+        let editable = hit.online;
+        let ann = self
+            .annotations
+            .as_ref()
+            .filter(|a| a.full_path.eq_ignore_ascii_case(&hit.full_path));
+        let user_tags: Vec<String> = ann.map(|a| a.tags.clone()).unwrap_or_default();
+        let file_tags: Vec<String> = ann
+            .map(|a| {
+                a.file_tags
+                    .iter()
+                    .filter(|t| !user_tags.iter().any(|u| u.eq_ignore_ascii_case(t)))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let note = ann.and_then(|a| a.note.as_ref()).map(|n| n.body.clone());
+        let editing_note = self
+            .editing_note
+            .as_ref()
+            .is_some_and(|(path, _)| path.eq_ignore_ascii_case(&hit.full_path));
+        if !editable && user_tags.is_empty() && file_tags.is_empty() && note.is_none() {
+            return None;
+        }
+
+        let chip = |label: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .text_xs()
+                .child(label)
+        };
+
+        let mut tags_row = div().flex().flex_wrap().items_center().gap_1();
+        for (i, tag) in user_tags.into_iter().enumerate() {
+            let remove = tag.clone();
+            let mut el = chip(format!("#{tag}"))
+                .bg(rgb(p.bg_accent_blue_tint))
+                .border_1()
+                .border_color(rgb(p.border_accent_blue_tint))
+                .text_color(rgb(p.accent_blue));
+            if editable {
+                el = el.child(
+                    div()
+                        .id(("tag-remove", i))
+                        .px_0p5()
+                        .rounded_sm()
+                        .text_color(rgb(p.text_muted))
+                        .hover(move |st| st.text_color(rgb(p.text_danger)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_tag(remove.clone(), cx);
+                        }))
+                        .child("×"),
+                );
+            }
+            tags_row = tags_row.child(el);
+        }
+        for tag in file_tags {
+            tags_row = tags_row.child(
+                chip(format!("#{tag}"))
+                    .bg(rgb(p.bg_meta_pill))
+                    .text_color(rgb(p.text_secondary)),
+            );
+        }
+        if editable {
+            let active = self.active_input == InputTarget::Tag;
+            tags_row = tags_row.child(
+                div()
+                    .id("tag-input")
+                    .w(px(120.0))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgb(p.bg_input))
+                    .border_1()
+                    .border_color(rgb(if active { p.accent_blue } else { p.border_subtle }))
+                    .text_xs()
+                    .text_color(rgb(p.text_primary))
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_tag_input_mouse_down))
+                    .child(TextInputElement {
+                        view: cx.entity(),
+                        target: InputTarget::Tag,
+                    }),
+            );
+        }
+
+        let small_button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(p.bg_input))
+                .border_1()
+                .border_color(rgb(p.border_subtle))
+                .hover(move |st| st.border_color(rgb(p.accent_blue)))
+                .text_xs()
+                .text_color(rgb(p.text_secondary))
+                .cursor_pointer()
+                .child(label)
+        };
+
+        let note_el: Option<AnyElement> = if editing_note {
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("note-input")
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(p.bg_input))
+                            .border_1()
+                            .border_color(rgb(if self.active_input == InputTarget::Note {
+                                p.accent_blue
+                            } else {
+                                p.border_subtle
+                            }))
+                            .text_xs()
+                            .text_color(rgb(p.text_primary))
+                            .cursor(CursorStyle::IBeam)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(Self::on_note_input_mouse_down),
+                            )
+                            .child(TextInputElement {
+                                view: cx.entity(),
+                                target: InputTarget::Note,
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(p.text_muted))
+                                    .child(s.annot_note_hint),
+                            )
+                            .child(small_button("note-cancel", s.annot_cancel).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.cancel_aux_input(window, cx);
+                                }),
+                            ))
+                            .child(
+                                small_button("note-save", s.annot_save)
+                                    .bg(rgb(p.accent_blue))
+                                    .text_color(rgb(p.text_on_accent))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.commit_note(window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else if let Some(body) = note {
+            let mut text = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .text_xs()
+                .text_color(rgb(p.text_secondary));
+            for line in body.lines().take(6) {
+                text = text.child(div().child(if line.is_empty() {
+                    " ".to_string()
+                } else {
+                    line.to_string()
+                }));
+            }
+            if body.lines().count() > 6 {
+                text = text.child(div().text_color(rgb(p.text_muted)).child("…"));
+            }
+            let mut row = div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .pl_2()
+                .border_l_2()
+                .border_color(rgb(p.accent_amber))
+                .child(text);
+            if editable {
+                row = row.child(small_button("note-edit", s.annot_edit_note).on_click(
+                    cx.listener(|this, _, window, cx| this.start_note_edit(window, cx)),
+                ));
+            }
+            Some(row.into_any_element())
+        } else if editable {
+            Some(
+                div()
+                    .flex()
+                    .child(small_button("note-add", s.annot_add_note).on_click(cx.listener(
+                        |this, _, window, cx| this.start_note_edit(window, cx),
+                    )))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        Some(
+            div()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(p.border_subtle))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(tags_row)
+                .children(note_el)
+                .into_any_element(),
+        )
     }
 
     fn render_preview_body(&self, hit: &SearchHit) -> impl IntoElement {
@@ -3541,7 +3853,7 @@ impl MagniAppView {
 
         let query_stat = if self.is_searching {
             s.searching_ellipsis.to_string()
-        } else if self.query_text.trim().is_empty() {
+        } else if self.query.text.trim().is_empty() {
             String::new()
         } else {
             let ms = self.last_elapsed_us as f64 / 1000.0;
@@ -3599,6 +3911,14 @@ impl MagniAppView {
 }
 
 /// Native OS IME / TSF / IMM32 input handler for the search bar (Chinese, Japanese, Korean, dead keys).
+/// Which text input receives keyboard / IME input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputTarget {
+    Query,
+    Tag,
+    Note,
+}
+
 impl EntityInputHandler for MagniAppView {
     fn text_for_range(
         &mut self,
@@ -3607,9 +3927,7 @@ impl EntityInputHandler for MagniAppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.range_from_utf16(&range_utf16);
-        actual_range.replace(self.range_to_utf16(&range));
-        Some(self.query_text[range].to_string())
+        self.field().text_for_range(range_utf16, actual_range)
     }
 
     fn selected_text_range(
@@ -3618,10 +3936,7 @@ impl EntityInputHandler for MagniAppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        Some(UTF16Selection {
-            range: self.range_to_utf16(&self.selected_range),
-            reversed: self.selection_reversed,
-        })
+        Some(self.field().selected_utf16())
     }
 
     fn marked_text_range(
@@ -3629,13 +3944,11 @@ impl EntityInputHandler for MagniAppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.marked_range
-            .as_ref()
-            .map(|range| self.range_to_utf16(range))
+        self.field().marked_utf16()
     }
 
     fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.marked_range = None;
+        self.field_mut().marked_range = None;
     }
 
     fn replace_text_in_range(
@@ -3645,20 +3958,8 @@ impl EntityInputHandler for MagniAppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or_else(|| self.marked_range.clone())
-            .unwrap_or_else(|| self.selected_range.clone());
-
-        let clean = new_text.replace(['\r', '\n'], "");
-        self.query_text.replace_range(range.clone(), &clean);
-        let new_cursor = range.start + clean.len();
-        self.selected_range = new_cursor..new_cursor;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        self.trigger_search();
-        cx.notify();
+        self.field_mut().replace_text_in_range(range_utf16, new_text);
+        self.after_edit(true, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -3669,31 +3970,8 @@ impl EntityInputHandler for MagniAppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or_else(|| self.marked_range.clone())
-            .unwrap_or_else(|| self.selected_range.clone());
-
-        self.query_text.replace_range(range.clone(), new_text);
-        if !new_text.is_empty() {
-            self.marked_range = Some(range.start..range.start + new_text.len());
-        } else {
-            self.marked_range = None;
-        }
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|nr| {
-                let s = clamp_char_boundary(&self.query_text, nr.start + range.start);
-                let e = clamp_char_boundary(&self.query_text, nr.end + range.start);
-                s..e
-            })
-            .unwrap_or_else(|| {
-                let end = range.start + new_text.len();
-                end..end
-            });
-        self.selection_reversed = false;
+        self.field_mut()
+            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range_utf16);
         cx.notify();
     }
 
@@ -3704,18 +3982,7 @@ impl EntityInputHandler for MagniAppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let last_layout = self.last_layout.as_ref()?;
-        let range = self.range_from_utf16(&range_utf16);
-        Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
-        ))
+        self.field().bounds_for_range(range_utf16, bounds)
     }
 
     fn character_index_for_point(
@@ -3724,33 +3991,32 @@ impl EntityInputHandler for MagniAppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let line_point = self.last_bounds?.localize(&pt)?;
-        let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.index_for_x(pt.x - line_point.x)?;
-        Some(self.offset_to_utf16(utf8_index))
+        self.field().character_index_for_point(pt)
     }
 }
 
-struct SearchInputElement {
+/// Paints one `TextField` of the view; only the active one receives input and shows a caret.
+struct TextInputElement {
     view: Entity<MagniAppView>,
+    target: InputTarget,
 }
 
-struct SearchInputPrepaint {
+struct TextInputPrepaint {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
 
-impl IntoElement for SearchInputElement {
+impl IntoElement for TextInputElement {
     type Element = Self;
     fn into_element(self) -> Self::Element {
         self
     }
 }
 
-impl Element for SearchInputElement {
+impl Element for TextInputElement {
     type RequestLayoutState = ();
-    type PrepaintState = SearchInputPrepaint;
+    type PrepaintState = TextInputPrepaint;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -3784,11 +4050,12 @@ impl Element for SearchInputElement {
     ) -> Self::PrepaintState {
         let view = self.view.read(cx);
         let p = view.palette();
-        let content = view.query_text.clone();
-        let selected_range = view.selected_range.clone();
-        let cursor = view.cursor_offset();
-        let marked_range = view.marked_range.clone();
-        let placeholder = view.placeholder_text();
+        let field = view.field_for(self.target);
+        let content = field.text.clone();
+        let selected_range = field.selected_range.clone();
+        let cursor = field.cursor_offset();
+        let marked_range = field.marked_range.clone();
+        let placeholder = view.placeholder_for(self.target);
         let style = window.text_style();
 
         let is_empty = content.is_empty();
@@ -3884,7 +4151,7 @@ impl Element for SearchInputElement {
             )
         };
 
-        SearchInputPrepaint {
+        TextInputPrepaint {
             line: Some(line),
             cursor: cursor_quad,
             selection,
@@ -3901,28 +4168,37 @@ impl Element for SearchInputElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.view.read(cx).focus_handle.clone();
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.view.clone()),
-            cx,
-        );
+        let (focus_handle, active) = {
+            let view = self.view.read(cx);
+            (view.focus_handle.clone(), view.active_input == self.target)
+        };
+        if active {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.view.clone()),
+                cx,
+            );
+        }
 
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection);
+        if active {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection);
+            }
         }
         let line = prepaint.line.take().unwrap();
         let _ = line.paint(bounds.origin, window.line_height(), window, cx);
 
-        if focus_handle.is_focused(window) {
+        if active && focus_handle.is_focused(window) {
             if let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);
             }
         }
 
+        let target = self.target;
         self.view.update(cx, |view, _cx| {
-            view.last_layout = Some(line);
-            view.last_bounds = Some(bounds);
+            let field = view.field_for_mut(target);
+            field.last_layout = Some(line);
+            field.last_bounds = Some(bounds);
         });
     }
 }
@@ -4076,36 +4352,6 @@ fn first_match_snippet(hit: &SearchHit) -> Option<String> {
         }
     }
     None
-}
-
-fn clamp_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    if idx == 0 {
-        return 0;
-    }
-    let mut i = idx.min(s.len()) - 1;
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
-    }
-    let mut i = idx + 1;
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 fn format_date_short(mtime_ms: i64) -> String {

@@ -1,5 +1,6 @@
 use magni_core::{
-    FilesystemKind, IgnoreRules, MagniConfig, Query, SearchResponse, VolumeId, VolumeInfo,
+    FileAnnotations, FilesystemKind, IgnoreRules, MagniConfig, Query, SearchResponse, VolumeId,
+    VolumeInfo,
 };
 use magni_fs::ntfs::{
     DEFAULT_USN_PIPE, NTFS_ROOT_FRN_INDEX, UsnCursor, UsnCursorStore, UsnDeltaStatus,
@@ -24,7 +25,28 @@ use std::time::{Duration, Instant};
 enum QueryCmd {
     Search { gen_id: u64, query: Query },
     LoadPreview { gen_id: u64, full_path: String, online: bool },
+    Annotate { full_path: String, op: AnnotOp },
     RefreshStatus,
+}
+
+/// K3 annotation operations on one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnotOp {
+    Load,
+    AddTags(Vec<String>),
+    RemoveTags(Vec<String>),
+    SetNote(Option<String>),
+}
+
+impl AnnotOp {
+    fn to_request(&self, path: PathBuf) -> IpcRequest {
+        match self.clone() {
+            AnnotOp::Load => IpcRequest::Annotations { path },
+            AnnotOp::AddTags(tags) => IpcRequest::AddTags { path, tags },
+            AnnotOp::RemoveTags(tags) => IpcRequest::RemoveTags { path, tags },
+            AnnotOp::SetNote(note) => IpcRequest::SetNote { path, note },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +98,12 @@ pub enum BackendEvent {
         full_path: String,
         lines: Vec<String>,
         note: Option<PreviewNote>,
+    },
+    Annotations {
+        full_path: String,
+        /// The request changed something (errors are worth surfacing).
+        mutation: bool,
+        result: Result<FileAnnotations, String>,
     },
     IndexingStarted {
         path: PathBuf,
@@ -323,6 +351,15 @@ impl SearchBackend {
                                         });
                                     }
                                 }
+                                QueryCmd::Annotate { full_path, op } => {
+                                    let result =
+                                        run_annotate(&rt, &cfg, &shared, &evt, &full_path, &op);
+                                    let _ = evt.send(BackendEvent::Annotations {
+                                        full_path,
+                                        mutation: op != AnnotOp::Load,
+                                        result,
+                                    });
+                                }
                                 QueryCmd::RefreshStatus => {
                                     send_status_event(&rt, &cfg, &shared, &evt);
                                 }
@@ -466,6 +503,11 @@ impl SearchBackend {
         gen_id
     }
 
+    /// Load or change a file's annotations; answered with `BackendEvent::Annotations`.
+    pub fn annotate(&self, full_path: String, op: AnnotOp) {
+        let _ = self.query_tx.send(QueryCmd::Annotate { full_path, op });
+    }
+
     pub fn index_path(&self, path: PathBuf) {
         let _ = self.indexer_tx.send(IndexerCmd::IndexPath { path });
     }
@@ -514,6 +556,42 @@ fn run_search(
     }
     let st = get_or_init_standalone(shared, config, evt_tx);
     (false, st.mgr.search(query))
+}
+
+/// Annotations go to `magnid` when it speaks protocol v3+, else to the embedded engine.
+fn run_annotate(
+    rt: &tokio::runtime::Runtime,
+    config: &MagniConfig,
+    shared: &SharedStandalone,
+    evt_tx: &Sender<BackendEvent>,
+    full_path: &str,
+    op: &AnnotOp,
+) -> Result<FileAnnotations, String> {
+    let path = PathBuf::from(full_path);
+    let hello = IpcRequest::Hello {
+        client: "mymagni-app".into(),
+        proto_version: magni_ipc::PROTO_VERSION,
+    };
+    if let Ok(IpcResponse::Hello { proto_version, .. }) =
+        rt.block_on(send_request(&config.pipe_name, &hello))
+    {
+        if proto_version >= magni_proto::MIN_ANNOTATIONS_PROTO {
+            return match rt.block_on(send_request(&config.pipe_name, &op.to_request(path))) {
+                Ok(IpcResponse::Annotations(a)) => Ok(a),
+                Ok(IpcResponse::Error { message }) => Err(message),
+                Ok(other) => Err(format!("unexpected response: {other:?}")),
+                Err(e) => Err(e.to_string()),
+            };
+        }
+    }
+    let st = get_or_init_standalone(shared, config, evt_tx);
+    let res = match op {
+        AnnotOp::Load => st.mgr.annotations(&path),
+        AnnotOp::AddTags(tags) => st.mgr.add_tags(&path, tags),
+        AnnotOp::RemoveTags(tags) => st.mgr.remove_tags(&path, tags),
+        AnnotOp::SetNote(note) => st.mgr.set_note(&path, note.as_deref()),
+    };
+    res.map_err(|e| format!("{e:#}"))
 }
 
 fn drive_letter_of_path(path: &Path) -> Option<char> {

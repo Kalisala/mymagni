@@ -497,6 +497,25 @@ impl VolumeLinkIndex {
             .collect()
     }
 
+    /// Tags parsed from one note (frontmatter + inline), case-insensitive path lookup.
+    pub fn note_tags(&self, rel_path: &str) -> Option<&[String]> {
+        let entry = self.notes.get(rel_path).or_else(|| {
+            let canon = self.canonical(rel_path)?;
+            self.notes.get(&canon)
+        })?;
+        Some(&entry.parsed.tags)
+    }
+
+    /// `(rel_path, tags)` of every tagged note, optionally limited to one collection root.
+    pub fn tagged_notes(&self, only_root: Option<&str>) -> Vec<(&str, &[String])> {
+        self.notes
+            .iter()
+            .filter(|(_, e)| !e.parsed.tags.is_empty())
+            .filter(|(rel, _)| only_root.is_none() || self.collection_of(rel) == only_root)
+            .map(|(rel, e)| (rel.as_str(), e.parsed.tags.as_slice()))
+            .collect()
+    }
+
     /// Notes carrying `tag` (or a nested `tag/child`).
     pub fn notes_with_tag(&self, info: &VolumeInfo, tag: &str, only_root: Option<&str>) -> Vec<String> {
         let t = tag.trim_start_matches('#').to_lowercase();

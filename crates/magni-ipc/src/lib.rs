@@ -2,8 +2,9 @@ pub mod usn;
 
 use anyhow::{Context, Result, bail};
 use magni_core::{
-    BacklinksResponse, CollectionInfo, LinkCompletion, LinkTarget, OutlinksResponse, Query,
-    SearchResponse, TagCount, VolumeId, VolumeInfo,
+    BacklinksResponse, CollectionInfo, FileAnnotations, Highlight, HighlightInput, ImportMode,
+    ImportStats, LinkCompletion, LinkTarget, OutlinksResponse, Query, SavedSearch, SearchResponse,
+    TagCount, VolumeId, VolumeInfo,
 };
 use magni_index::{ContentBatchStats, IndexStatus, LinkBatchStats};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// IPC protocol version. Bump when requests/responses change incompatibly.
 /// v1: original search/index protocol. v2: `Hello` handshake + K1 link-graph requests.
+/// v3: K3 sidecar annotations.
 /// Shared with the vendored client crate `magni-proto`.
 pub const PROTO_VERSION: u32 = magni_proto::PROTO_VERSION;
 
@@ -45,13 +47,37 @@ pub enum IpcRequest {
     ResolveLink { from: PathBuf, target: String },
     /// `[[` completion candidates for the note being edited at `from`.
     CompleteLink { from: PathBuf, prefix: String, limit: usize },
-    /// Tag counts for the collection containing `scope`, or all collections.
+    /// Tag counts (note tags merged with user tags) for the collection or folder containing
+    /// `scope`, or everything.
     Tags { scope: Option<PathBuf> },
-    /// Notes tagged `tag` (nested tags included).
+    /// Files tagged `tag` (nested tags included), from note tags and user tags.
     ByTag { tag: String, scope: Option<PathBuf> },
     ListCollections,
     /// Add (`enabled = true`) or remove a manual note collection rooted at `path`.
     SetCollection { path: PathBuf, enabled: bool },
+
+    /// K3: user tags, note and highlights of a file, plus its own tags.
+    Annotations { path: PathBuf },
+    SavedSearches,
+    AddTags { path: PathBuf, tags: Vec<String> },
+    RemoveTags { path: PathBuf, tags: Vec<String> },
+    /// `None` (or blank) deletes the note.
+    SetNote { path: PathBuf, note: Option<String> },
+    AddHighlight { path: PathBuf, highlight: HighlightInput },
+    RemoveHighlight { id: i64 },
+    PutSavedSearch {
+        name: String,
+        query: String,
+        mode: Option<String>,
+        scope: Option<String>,
+    },
+    DeleteSavedSearch { name: String },
+    /// Annotated files that vanished and were not re-found.
+    MissingAnnotations,
+    /// Forget annotations of files missing longer than `older_than_days` (None = all missing).
+    PruneMissingAnnotations { older_than_days: Option<u32> },
+    ExportAnnotations,
+    ImportAnnotations { json: String, mode: ImportMode },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +116,17 @@ pub enum IpcResponse {
     Notes(Vec<String>),
     Collections(Vec<CollectionInfo>),
     LinksIndexed(LinkBatchStats),
+
+    Annotations(FileAnnotations),
+    SavedSearches(Vec<SavedSearch>),
+    SavedSearch(SavedSearch),
+    Highlight(Highlight),
+    AnnotationList(Vec<FileAnnotations>),
+    /// Generic count / success result (`RemoveHighlight`, `DeleteSavedSearch`, prune).
+    Count(u64),
+    /// Pretty JSON export document.
+    AnnotationsExport(String),
+    AnnotationsImported(ImportStats),
 }
 
 pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<()>
@@ -186,6 +223,8 @@ mod wire_compat {
             ClientRequest::Tags { scope: None },
             ClientRequest::ByTag { tag: "t".into(), scope: Some("C:/v".into()) },
             ClientRequest::ListCollections,
+            ClientRequest::Annotations { path: "C:/v/a.pdf".into() },
+            ClientRequest::SavedSearches,
         ];
         for r in reqs {
             let ipc: IpcRequest = via_json(&r);
@@ -231,6 +270,35 @@ mod wire_compat {
             IpcResponse::Tags(vec![]),
             IpcResponse::Notes(vec!["C:/v/a.md".into()]),
             IpcResponse::Collections(vec![]),
+            IpcResponse::Annotations(FileAnnotations {
+                full_path: "C:/v/a.pdf".into(),
+                volume_id: "ntfs-1".into(),
+                rel_path: "v/a.pdf".into(),
+                tags: vec!["work".into()],
+                file_tags: vec!["x".into()],
+                note: Some(magni_core::FileNote { body: "n".into(), updated_ms: 1 }),
+                highlights: vec![Highlight {
+                    id: 1,
+                    quote: "q".into(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                    start: Some(1),
+                    end: Some(2),
+                    page: None,
+                    color: None,
+                    comment: None,
+                    created_ms: 3,
+                }],
+                missing: false,
+            }),
+            IpcResponse::SavedSearches(vec![SavedSearch {
+                name: "s".into(),
+                query: "q".into(),
+                mode: None,
+                scope: None,
+                created_ms: 1,
+                updated_ms: 2,
+            }]),
         ];
         for r in resps {
             let c: ClientResponse = via_json(&r);

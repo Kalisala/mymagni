@@ -1,8 +1,9 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use magni_core::{
-    DriveKind, FileRecord, FilesystemKind, IgnoreRules, LinkTarget, MagniConfig, OnlineFilter,
-    Query, QueryMode, SearchResponse, VolumeId, VolumeInfo,
+    DriveKind, FileAnnotations, FileRecord, FilesystemKind, HighlightInput, IgnoreRules,
+    ImportMode, LinkTarget, MagniConfig, OnlineFilter, Query, QueryMode, SearchResponse, VolumeId,
+    VolumeInfo,
 };
 use magni_fs::ntfs::{DEFAULT_USN_PIPE, UsnCursorStore, query_usn_journal_direct};
 use magni_fs::{discover_mounted_volumes, inspect_root, scan_root};
@@ -172,11 +173,11 @@ enum Commands {
         path: PathBuf,
     },
 
-    /// List tags across all note collections (or the one containing PATH).
+    /// List tags (note tags + MyMagni tags) everywhere, or in the collection / folder at PATH.
     Tags {
-        /// Any path inside a collection, to limit the listing to that collection.
+        /// A path inside a collection (limits to that collection) or a folder.
         path: Option<PathBuf>,
-        /// List the notes carrying this tag (nested tags included) instead of tag counts.
+        /// List the files carrying this tag (nested tags included) instead of tag counts.
         #[arg(long)]
         tag: Option<String>,
     },
@@ -185,6 +186,40 @@ enum Commands {
     Collections {
         #[command(subcommand)]
         action: Option<CollectionCommands>,
+    },
+
+    /// Attach tags to a file (stored beside the file in MyMagni; the file is not modified).
+    Tag {
+        path: PathBuf,
+        #[arg(required = true)]
+        tags: Vec<String>,
+    },
+
+    /// Remove MyMagni tags from a file.
+    Untag {
+        path: PathBuf,
+        #[arg(required = true)]
+        tags: Vec<String>,
+    },
+
+    /// Show, set (`magni note FILE "text"`, `-` reads stdin) or clear a file's note.
+    Note {
+        path: PathBuf,
+        text: Option<String>,
+        #[arg(long, conflicts_with = "text")]
+        clear: bool,
+    },
+
+    /// File annotations: show, highlights, missing files, export / import.
+    Annot {
+        #[command(subcommand)]
+        action: AnnotCommands,
+    },
+
+    /// Saved searches: list, add, remove, run.
+    Saved {
+        #[command(subcommand)]
+        action: Option<SavedCommands>,
     },
 
     /// Stop the running `magnid` daemon.
@@ -231,6 +266,69 @@ enum CollectionCommands {
     Add { path: PathBuf },
     /// Stop treating a manually added folder as a note collection.
     Remove { path: PathBuf },
+}
+
+#[derive(Debug, Subcommand)]
+enum AnnotCommands {
+    /// Show a file's tags, note and highlights.
+    Show {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Highlight a passage of a file.
+    Highlight {
+        path: PathBuf,
+        /// The exact highlighted text.
+        quote: String,
+        #[arg(long)]
+        page: Option<u32>,
+        #[arg(long)]
+        comment: Option<String>,
+        #[arg(long)]
+        color: Option<String>,
+    },
+    /// Delete a highlight by id (see `magni annot show`).
+    Unhighlight { id: i64 },
+    /// List annotated files that disappeared and were not re-found by content.
+    Missing,
+    /// Forget annotations of missing files.
+    Prune {
+        /// Only those missing for more than N days.
+        #[arg(long)]
+        older_than_days: Option<u32>,
+    },
+    /// Write every annotation as JSON (to FILE, or stdout).
+    Export { file: Option<PathBuf> },
+    /// Load a JSON export (merging by default).
+    Import {
+        file: PathBuf,
+        /// Wipe existing annotations first instead of merging.
+        #[arg(long)]
+        replace: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SavedCommands {
+    /// Save (or overwrite) a named search.
+    Add {
+        name: String,
+        query: String,
+        /// filename (default), content, regex or hybrid.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Limit to paths containing this (an `in:` filter).
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    Remove { name: String },
+    /// Run a saved search.
+    Run {
+        name: String,
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -672,7 +770,7 @@ async fn main() -> Result<()> {
 
         Commands::Backlinks { path } => {
             let req = IpcRequest::Backlinks { path: absolute(&path) };
-            match links_request(&config, cli.standalone, req).await? {
+            match engine_request(&config, cli.standalone, req).await? {
                 IpcResponse::Backlinks(r) => {
                     println!(
                         "{} backlink(s) to {}  [collection {}] in {} µs",
@@ -694,7 +792,7 @@ async fn main() -> Result<()> {
 
         Commands::Links { path } => {
             let req = IpcRequest::Outlinks { path: absolute(&path) };
-            match links_request(&config, cli.standalone, req).await? {
+            match engine_request(&config, cli.standalone, req).await? {
                 IpcResponse::Outlinks(r) => {
                     println!(
                         "{} link(s) in {}  [collection {}] in {} µs",
@@ -731,7 +829,7 @@ async fn main() -> Result<()> {
                 Some(tag) => IpcRequest::ByTag { tag, scope },
                 None => IpcRequest::Tags { scope },
             };
-            match links_request(&config, cli.standalone, req).await? {
+            match engine_request(&config, cli.standalone, req).await? {
                 IpcResponse::Tags(tags) => {
                     if tags.is_empty() {
                         println!("(no tags)");
@@ -741,7 +839,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 IpcResponse::Notes(notes) => {
-                    println!("{} note(s)", notes.len());
+                    println!("{} file(s)", notes.len());
                     for n in notes {
                         println!("  {n}");
                     }
@@ -762,7 +860,7 @@ async fn main() -> Result<()> {
                     enabled: false,
                 },
             };
-            match links_request(&config, cli.standalone, req).await? {
+            match engine_request(&config, cli.standalone, req).await? {
                 IpcResponse::Collections(cols) => {
                     if cols.is_empty() {
                         println!(
@@ -787,6 +885,179 @@ async fn main() -> Result<()> {
                 other => unexpected(other)?,
             }
         }
+
+        Commands::Tag { path, tags } => {
+            let req = IpcRequest::AddTags { path: absolute(&path), tags };
+            print_annotations(&expect_annotations(engine_request(&config, cli.standalone, req).await?)?);
+        }
+
+        Commands::Untag { path, tags } => {
+            let req = IpcRequest::RemoveTags { path: absolute(&path), tags };
+            print_annotations(&expect_annotations(engine_request(&config, cli.standalone, req).await?)?);
+        }
+
+        Commands::Note { path, text, clear } => {
+            let path = absolute(&path);
+            let req = if clear {
+                IpcRequest::SetNote { path, note: None }
+            } else if let Some(text) = text {
+                let text = if text == "-" {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                    buf
+                } else {
+                    text
+                };
+                IpcRequest::SetNote { path, note: Some(text) }
+            } else {
+                IpcRequest::Annotations { path }
+            };
+            let fa = expect_annotations(engine_request(&config, cli.standalone, req).await?)?;
+            match &fa.note {
+                Some(n) => println!("{}", n.body),
+                None => println!("(no note)"),
+            }
+        }
+
+        Commands::Annot { action } => match action {
+            AnnotCommands::Show { path, json } => {
+                let req = IpcRequest::Annotations { path: absolute(&path) };
+                let fa = expect_annotations(engine_request(&config, cli.standalone, req).await?)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&fa)?);
+                } else {
+                    print_annotations(&fa);
+                }
+            }
+            AnnotCommands::Highlight { path, quote, page, comment, color } => {
+                let req = IpcRequest::AddHighlight {
+                    path: absolute(&path),
+                    highlight: HighlightInput { quote, page, comment, color, ..Default::default() },
+                };
+                match engine_request(&config, cli.standalone, req).await? {
+                    IpcResponse::Highlight(h) => println!("highlight #{} added", h.id),
+                    other => unexpected(other)?,
+                }
+            }
+            AnnotCommands::Unhighlight { id } => {
+                match engine_request(&config, cli.standalone, IpcRequest::RemoveHighlight { id }).await? {
+                    IpcResponse::Count(1) => println!("highlight #{id} removed"),
+                    IpcResponse::Count(_) => bail!("no highlight #{id}"),
+                    other => unexpected(other)?,
+                }
+            }
+            AnnotCommands::Missing => {
+                match engine_request(&config, cli.standalone, IpcRequest::MissingAnnotations).await? {
+                    IpcResponse::AnnotationList(list) => {
+                        if list.is_empty() {
+                            println!("(no missing annotated files)");
+                        }
+                        for fa in list {
+                            println!(
+                                "  {}  [{} tag(s){}{}]",
+                                if fa.full_path.is_empty() { &fa.rel_path } else { &fa.full_path },
+                                fa.tags.len(),
+                                if fa.note.is_some() { ", note" } else { "" },
+                                if fa.highlights.is_empty() { String::new() } else { format!(", {} highlight(s)", fa.highlights.len()) },
+                            );
+                        }
+                    }
+                    other => unexpected(other)?,
+                }
+            }
+            AnnotCommands::Prune { older_than_days } => {
+                let req = IpcRequest::PruneMissingAnnotations { older_than_days };
+                match engine_request(&config, cli.standalone, req).await? {
+                    IpcResponse::Count(n) => println!("forgot annotations of {n} missing file(s)"),
+                    other => unexpected(other)?,
+                }
+            }
+            AnnotCommands::Export { file } => {
+                match engine_request(&config, cli.standalone, IpcRequest::ExportAnnotations).await? {
+                    IpcResponse::AnnotationsExport(json) => match file {
+                        Some(f) => {
+                            std::fs::write(&f, json)?;
+                            println!("exported to {}", f.display());
+                        }
+                        None => println!("{json}"),
+                    },
+                    other => unexpected(other)?,
+                }
+            }
+            AnnotCommands::Import { file, replace } => {
+                let json = std::fs::read_to_string(&file)?;
+                let mode = if replace { ImportMode::Replace } else { ImportMode::Merge };
+                match engine_request(&config, cli.standalone, IpcRequest::ImportAnnotations { json, mode }).await? {
+                    IpcResponse::AnnotationsImported(s) => println!(
+                        "imported {} file(s): {} tag(s), {} note(s), {} highlight(s), {} saved search(es)",
+                        s.files, s.tags, s.notes, s.highlights, s.saved_searches
+                    ),
+                    other => unexpected(other)?,
+                }
+            }
+        },
+
+        Commands::Saved { action } => match action {
+            None => match engine_request(&config, cli.standalone, IpcRequest::SavedSearches).await? {
+                IpcResponse::SavedSearches(list) => {
+                    if list.is_empty() {
+                        println!("(no saved searches — `magni saved add <name> <query>`)");
+                    }
+                    for s in list {
+                        println!(
+                            "  {:<20} {}{}{}",
+                            s.name,
+                            s.query,
+                            s.mode.map(|m| format!("  [{m}]")).unwrap_or_default(),
+                            s.scope.map(|sc| format!("  in:{sc}")).unwrap_or_default()
+                        );
+                    }
+                }
+                other => unexpected(other)?,
+            },
+            Some(SavedCommands::Add { name, query, mode, scope }) => {
+                if let Some(m) = &mode {
+                    parse_mode(m)?;
+                }
+                if scope.as_deref().is_some_and(|s| s.chars().any(char::is_whitespace)) {
+                    bail!("--scope cannot contain spaces (it is an `in:` filter)");
+                }
+                let req = IpcRequest::PutSavedSearch { name, query, mode, scope };
+                match engine_request(&config, cli.standalone, req).await? {
+                    IpcResponse::SavedSearch(s) => println!("saved \"{}\"", s.name),
+                    other => unexpected(other)?,
+                }
+            }
+            Some(SavedCommands::Remove { name }) => {
+                match engine_request(&config, cli.standalone, IpcRequest::DeleteSavedSearch { name: name.clone() }).await? {
+                    IpcResponse::Count(1) => println!("removed \"{name}\""),
+                    IpcResponse::Count(_) => bail!("no saved search named \"{name}\""),
+                    other => unexpected(other)?,
+                }
+            }
+            Some(SavedCommands::Run { name, limit }) => {
+                let list = match engine_request(&config, cli.standalone, IpcRequest::SavedSearches).await? {
+                    IpcResponse::SavedSearches(l) => l,
+                    other => return unexpected(other),
+                };
+                let Some(s) = list.into_iter().find(|s| s.name == name) else {
+                    bail!("no saved search named \"{name}\"");
+                };
+                let mode = s.mode.as_deref().map(parse_mode).transpose()?.unwrap_or(QueryMode::Filename);
+                let raw = match &s.scope {
+                    Some(scope) => format!("{} in:{}", s.query, scope.replace('\\', "/")),
+                    None => s.query.clone(),
+                };
+                let mut q = Query::parse_with_mode(&raw, mode);
+                q.limit = limit;
+                let resp = execute_query(&config, cli.standalone, &q).await?;
+                if q.mode == QueryMode::Filename {
+                    print_filename_results(&resp);
+                } else {
+                    print_content_results(&resp, true);
+                }
+            }
+        },
 
         Commands::Bench { count, dir, query } => {
             run_bench(count, dir, &query)?;
@@ -845,9 +1116,9 @@ fn unexpected(resp: IpcResponse) -> Result<()> {
     }
 }
 
-/// Send a link-graph request to `magnid`, falling back to the persisted index when the daemon is
-/// not running (or is too old to understand link requests).
-async fn links_request(
+/// Send a knowledge-engine request (links, tags, annotations) to `magnid`, falling back to the
+/// persisted index when the daemon is not running or is too old for the request.
+async fn engine_request(
     config: &MagniConfig,
     standalone: bool,
     req: IpcRequest,
@@ -860,15 +1131,72 @@ async fn links_request(
         if let Ok(IpcResponse::Hello { proto_version, .. }) =
             send_request(&config.pipe_name, &hello).await
         {
-            if proto_version >= 2 {
+            if proto_version >= min_proto(&req) {
                 return send_request(&config.pipe_name, &req).await;
             }
         }
     }
-    links_standalone(config, req)
+    engine_standalone(config, req)
 }
 
-fn links_standalone(config: &MagniConfig, req: IpcRequest) -> Result<IpcResponse> {
+/// Daemon protocol version needed for a request (v2 links, v3 annotations).
+fn min_proto(req: &IpcRequest) -> u32 {
+    match req {
+        IpcRequest::Backlinks { .. }
+        | IpcRequest::Outlinks { .. }
+        | IpcRequest::ResolveLink { .. }
+        | IpcRequest::CompleteLink { .. }
+        | IpcRequest::ListCollections
+        | IpcRequest::SetCollection { .. } => 2,
+        // Tag listings merge user tags since v3.
+        _ => 3,
+    }
+}
+
+fn parse_mode(m: &str) -> Result<QueryMode> {
+    Ok(match m.to_ascii_lowercase().as_str() {
+        "filename" | "name" => QueryMode::Filename,
+        "content" => QueryMode::Content,
+        "regex" => QueryMode::Regex,
+        "hybrid" => QueryMode::Hybrid,
+        other => bail!("unknown mode {other:?} (filename, content, regex, hybrid)"),
+    })
+}
+
+fn expect_annotations(resp: IpcResponse) -> Result<FileAnnotations> {
+    match resp {
+        IpcResponse::Annotations(a) => Ok(a),
+        IpcResponse::Error { message } => bail!(message),
+        other => bail!("unexpected response: {other:?}"),
+    }
+}
+
+fn print_annotations(fa: &FileAnnotations) {
+    println!("{}{}", if fa.full_path.is_empty() { &fa.rel_path } else { &fa.full_path }, if fa.missing { "  (MISSING)" } else { "" });
+    let tags: Vec<String> = fa.tags.iter().map(|t| format!("#{t}")).collect();
+    println!("  tags:       {}", if tags.is_empty() { "-".to_string() } else { tags.join(" ") });
+    if !fa.file_tags.is_empty() {
+        let ft: Vec<String> = fa.file_tags.iter().map(|t| format!("#{t}")).collect();
+        println!("  file tags:  {}  (from the file itself)", ft.join(" "));
+    }
+    match &fa.note {
+        Some(n) => {
+            let mut lines = n.body.lines();
+            println!("  note:       {}", lines.next().unwrap_or(""));
+            for l in lines {
+                println!("              {l}");
+            }
+        }
+        None => println!("  note:       -"),
+    }
+    for h in &fa.highlights {
+        let page = h.page.map(|p| format!(" p.{p}")).unwrap_or_default();
+        let comment = h.comment.as_ref().map(|c| format!("  — {c}")).unwrap_or_default();
+        println!("  highlight #{}{page}: \"{}\"{comment}", h.id, h.quote);
+    }
+}
+
+fn engine_standalone(config: &MagniConfig, req: IpcRequest) -> Result<IpcResponse> {
     let mgr = IndexManager::new(config.data_dir.clone());
     mgr.load_from_disk()?;
     let mounted: Vec<_> = discover_mounted_volumes()
@@ -897,7 +1225,34 @@ fn links_standalone(config: &MagniConfig, req: IpcRequest) -> Result<IpcResponse
             mgr.save_dirty_links(None)?;
             IpcResponse::LinksIndexed(stats)
         }
-        other => bail!("not a link request: {other:?}"),
+        IpcRequest::Annotations { path } => IpcResponse::Annotations(mgr.annotations(&path)?),
+        IpcRequest::SavedSearches => IpcResponse::SavedSearches(mgr.saved_searches()?),
+        IpcRequest::AddTags { path, tags } => IpcResponse::Annotations(mgr.add_tags(&path, &tags)?),
+        IpcRequest::RemoveTags { path, tags } => {
+            IpcResponse::Annotations(mgr.remove_tags(&path, &tags)?)
+        }
+        IpcRequest::SetNote { path, note } => {
+            IpcResponse::Annotations(mgr.set_note(&path, note.as_deref())?)
+        }
+        IpcRequest::AddHighlight { path, highlight } => {
+            IpcResponse::Highlight(mgr.add_highlight(&path, highlight)?)
+        }
+        IpcRequest::RemoveHighlight { id } => IpcResponse::Count(mgr.remove_highlight(id)? as u64),
+        IpcRequest::PutSavedSearch { name, query, mode, scope } => {
+            IpcResponse::SavedSearch(mgr.put_saved_search(&name, &query, mode, scope)?)
+        }
+        IpcRequest::DeleteSavedSearch { name } => {
+            IpcResponse::Count(mgr.delete_saved_search(&name)? as u64)
+        }
+        IpcRequest::MissingAnnotations => IpcResponse::AnnotationList(mgr.missing_annotations()?),
+        IpcRequest::PruneMissingAnnotations { older_than_days } => {
+            IpcResponse::Count(mgr.prune_missing_annotations(older_than_days)? as u64)
+        }
+        IpcRequest::ExportAnnotations => IpcResponse::AnnotationsExport(mgr.export_annotations()?),
+        IpcRequest::ImportAnnotations { json, mode } => {
+            IpcResponse::AnnotationsImported(mgr.import_annotations(&json, mode)?)
+        }
+        other => bail!("not a knowledge-engine request: {other:?}"),
     };
     Ok(resp)
 }

@@ -101,6 +101,18 @@ impl VolumePartition {
         out
     }
 
+    /// Case-insensitive lookup of one alive entry; returns it with its indexed (canonical) casing.
+    pub fn lookup(&self, rel_path: &str) -> Option<FileRecord> {
+        let id = *self.path_to_id.get(&normalize_key(rel_path))?;
+        let slot = self.entries.get(id as usize).filter(|s| s.alive)?;
+        Some(FileRecord {
+            rel_path: self.slot_path(slot).to_string(),
+            size: slot.size,
+            mtime_ms: slot.mtime_ms,
+            is_dir: slot.is_dir,
+        })
+    }
+
     pub fn upsert(&mut self, record: FileRecord) {
         let mut trigram_buf = Vec::with_capacity(128);
         self.insert_internal(record, &mut trigram_buf);

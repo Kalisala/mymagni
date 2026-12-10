@@ -8,6 +8,7 @@ anyhow.workspace = true
 bincode.workspace = true
 chrono.workspace = true
 encoding_rs.workspace = true
+magni-annot = { path = "../magni-annot" }
 magni-core = { path = "../magni-core" }
 magni-extract = { path = "../magni-extract" }
 memchr.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "magni-annot"
+version.workspace = true
+edition.workspace = true
+description = "K3 sidecar annotations: backend-neutral AnnotationStore trait, SQLite + in-memory backends, migrations, JSON export/import."
+
+[dependencies]
+anyhow.workspace = true
+blake3 = "1.8"
+magni-proto = { path = "../magni-proto" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

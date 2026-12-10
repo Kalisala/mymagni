@@ -636,6 +636,90 @@ async fn handle_request(state: Arc<DaemonState>, req: IpcRequest) -> IpcResponse
             })
             .await
         }
+        IpcRequest::Annotations { path } => {
+            blocking(state, move |s| s.index.annotations(&path).map(IpcResponse::Annotations)).await
+        }
+        IpcRequest::SavedSearches => {
+            blocking(state, move |s| s.index.saved_searches().map(IpcResponse::SavedSearches)).await
+        }
+        IpcRequest::AddTags { path, tags } => {
+            blocking(state, move |s| s.index.add_tags(&path, &tags).map(IpcResponse::Annotations))
+                .await
+        }
+        IpcRequest::RemoveTags { path, tags } => {
+            blocking(state, move |s| {
+                s.index.remove_tags(&path, &tags).map(IpcResponse::Annotations)
+            })
+            .await
+        }
+        IpcRequest::SetNote { path, note } => {
+            blocking(state, move |s| {
+                s.index
+                    .set_note(&path, note.as_deref())
+                    .map(IpcResponse::Annotations)
+            })
+            .await
+        }
+        IpcRequest::AddHighlight { path, highlight } => {
+            blocking(state, move |s| {
+                s.index
+                    .add_highlight(&path, highlight)
+                    .map(IpcResponse::Highlight)
+            })
+            .await
+        }
+        IpcRequest::RemoveHighlight { id } => {
+            blocking(state, move |s| {
+                s.index
+                    .remove_highlight(id)
+                    .map(|ok| IpcResponse::Count(ok as u64))
+            })
+            .await
+        }
+        IpcRequest::PutSavedSearch { name, query, mode, scope } => {
+            blocking(state, move |s| {
+                s.index
+                    .put_saved_search(&name, &query, mode, scope)
+                    .map(IpcResponse::SavedSearch)
+            })
+            .await
+        }
+        IpcRequest::DeleteSavedSearch { name } => {
+            blocking(state, move |s| {
+                s.index
+                    .delete_saved_search(&name)
+                    .map(|ok| IpcResponse::Count(ok as u64))
+            })
+            .await
+        }
+        IpcRequest::MissingAnnotations => {
+            blocking(state, move |s| {
+                s.index.missing_annotations().map(IpcResponse::AnnotationList)
+            })
+            .await
+        }
+        IpcRequest::PruneMissingAnnotations { older_than_days } => {
+            blocking(state, move |s| {
+                s.index
+                    .prune_missing_annotations(older_than_days)
+                    .map(|n| IpcResponse::Count(n as u64))
+            })
+            .await
+        }
+        IpcRequest::ExportAnnotations => {
+            blocking(state, move |s| {
+                s.index.export_annotations().map(IpcResponse::AnnotationsExport)
+            })
+            .await
+        }
+        IpcRequest::ImportAnnotations { json, mode } => {
+            blocking(state, move |s| {
+                s.index
+                    .import_annotations(&json, mode)
+                    .map(IpcResponse::AnnotationsImported)
+            })
+            .await
+        }
         IpcRequest::Shutdown => {
             state.shutdown_flag.store(true, Ordering::SeqCst);
             state.shutdown_notify.notify_waiters();

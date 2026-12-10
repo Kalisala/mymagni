@@ -103,7 +103,7 @@ MyMagni grows from machine-wide search into a **local knowledge engine**: it ind
 - **Verified end-to-end** against a live `magnid`: launch-at-line, Backlinks panel, backlink click-through, wikilink follow (resolved / ambiguous / missing), `[[` popup with alias and duplicate-name disambiguation.
 - **Follow-ups (not in K2):** MyMD renders YAML frontmatter as text (enable metadata blocks in its preview); `![[embed]]` of notes is shown as an image link only.
 
-## K3 — Sidecar Annotations · M
+## K3 — Sidecar Annotations · M — ✅ implemented (MyMagni branch `k3-annotations`, MyMD branch `k3-annotations-display`)
 
 - **Storage abstraction (D2):**
   - `AnnotationStore` trait in a new `magni-annot` crate exposing domain operations only (no SQL leaks into callers).
@@ -114,6 +114,45 @@ MyMagni grows from machine-wide search into a **local knowledge engine**: it ind
 - **Identity:** blake3 content hash + `(VolumeId, rel_path)`; survives moves/renames, re-links after edits via path.
 - **Entities:** tags (merged with frontmatter tags), file notes, highlights (text-quote + position anchors, W3C-annotation style), saved searches / smart collections.
 - **UI:** tag chips + note field in MyMagni preview pane; MyMD displays tags (read-only for now).
+
+**Shipped**
+
+- **`magni-annot` crate.**
+  - `AnnotationStore` is a small set of *primitive* operations (files, tags, notes, highlights, saved searches, transactions, clear) with no SQL in its surface. A replacement backend only implements those.
+  - All policy lives in the `Annotations` service: tag normalization, garbage-collecting empty rows, hash re-linking, and export/import.
+  - The canonical schema (v1) is documented once in `store.rs`.
+  - `SqliteStore` (bundled `rusqlite`, WAL, numbered `MIGRATIONS` tracked by `PRAGMA user_version`) refuses to open a database with a newer schema. `MemoryStore` is the reference implementation.
+  - `conformance::run` is the backend contract (10 checks). Both stores pass it, and so does SQLite on disk.
+  - JSON export round-trips losslessly between backends (Memory → SQLite → export is identical). Import supports `merge` and `replace`, is atomic, and rejects a newer schema.
+- **Identity and move tracking.**
+  - Rows are keyed by `(volume_id, case-insensitive path)` plus a content hash: `b3:` is blake3 of the whole file; `b3s:` is a sampled hash for files over 64 MiB, so tagging a huge video stays instant.
+  - A removed annotated file is marked *missing*, not deleted. A file that appears with the same size and hash is re-linked:
+    - live through the watcher (verified: a rename under `magnid` is re-linked in under 3 s);
+    - or after a rescan (a move while nothing was running).
+  - Only annotated paths, and new files whose size matches a missing one, are ever hashed.
+  - `magni annot missing` / `prune` manage leftovers.
+- **Storage location:** `<data>/annotations.sqlite`. It is opened lazily and never created by reads or background hooks.
+- **Merged tags.**
+  - `Tags` / `ByTag` combine note tags (K1) with user tags; each file counts a tag once.
+  - A scope can be a note collection or any indexed folder. Nested `tag/child` matches.
+- **Protocol v3.**
+  - `magni-proto` adds `Annotations { path }` and `SavedSearches`, used by MyMD.
+  - `magni-ipc` adds the write side: `AddTags`, `RemoveTags`, `SetNote`, `AddHighlight`, `RemoveHighlight`, `PutSavedSearch`, `DeleteSavedSearch`, `MissingAnnotations`, `PruneMissingAnnotations`, `ExportAnnotations`, `ImportAnnotations`.
+- **CLI:**
+  - `magni tag` / `untag`
+  - `magni note FILE ["text" | - | --clear]`
+  - `magni annot show|highlight|unhighlight|missing|prune|export|import`
+  - `magni saved [add|remove|run]`
+  - All of these go through the daemon when it speaks v3, otherwise standalone.
+- **MyMagni app.**
+  - The single hard-wired search-box text state became a reusable IME-aware `TextField`; key and IME input go to the active input (search, tag, or note).
+  - The preview pane shows user tag chips (× removes), read-only file-tag chips, and a `+ tag` input (comma-separated, CJK and nested tags OK).
+  - The note shows inline with Edit; the single-line editor uses `↵` for line breaks (Shift+Enter). An unsaved note edit is saved when the selection moves.
+- **MyMD:** read-only tag chips and the note at the top of the Backlinks panel (daemon proto ≥ 3).
+- **Follow-ups:**
+  - highlights have no GUI yet (CLI / IPC only);
+  - saved searches are not yet listed in the app;
+  - no `tag:` query filter in the search syntax yet.
 
 ## K4 — Hybrid Semantic Search (supersedes Phase 6) · L
 

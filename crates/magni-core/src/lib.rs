@@ -1,7 +1,11 @@
 pub mod config;
 pub mod file;
 /// K1 knowledge-graph types live in `magni-proto` so client apps (MyMD) can share them.
+pub use magni_proto::annotations;
 pub use magni_proto::links;
+pub use annotations::{
+    FileAnnotations, FileNote, Highlight, HighlightInput, ImportMode, ImportStats, SavedSearch,
+};
 pub mod query;
 pub mod volume;
 

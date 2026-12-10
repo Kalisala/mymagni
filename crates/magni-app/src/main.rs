@@ -4,6 +4,7 @@ mod assets;
 mod backend;
 mod i18n;
 mod prefs;
+mod textfield;
 mod theme;
 mod tray;
 mod ui;

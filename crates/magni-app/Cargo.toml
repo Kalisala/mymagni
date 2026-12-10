@@ -17,6 +17,7 @@ magni-core = { path = "../magni-core" }
 magni-fs = { path = "../magni-fs" }
 magni-index = { path = "../magni-index" }
 magni-ipc = { path = "../magni-ipc" }
+magni-proto = { path = "../magni-proto" }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

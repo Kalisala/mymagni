@@ -1,3 +1,4 @@
+pub mod annotations;
 pub mod content;
 pub mod links;
 pub mod manager;

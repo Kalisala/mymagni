@@ -9,9 +9,10 @@ use chrono::Utc;
 use magni_core::{
     BacklinksResponse, CollectionInfo, DriveKind, FileRecord, LinkCompletion, LinkTarget,
     OnlineFilter, OutlinksResponse, Query, QueryMode, SearchHit, SearchResponse, SortOrder,
-    TagCount, VolumeId, VolumeInfo,
+    VolumeId, VolumeInfo,
 };
-use parking_lot::RwLock;
+use crate::annotations::AnnotState;
+use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -44,10 +45,12 @@ pub struct IndexStatus {
 pub struct IndexManager {
     data_dir: PathBuf,
     max_content_file_bytes: u64,
-    partitions: RwLock<HashMap<VolumeId, VolumePartition>>,
+    pub(crate) partitions: RwLock<HashMap<VolumeId, VolumePartition>>,
     content_indices: RwLock<HashMap<VolumeId, VolumeContentIndex>>,
     /// K1 link graph, only for volumes containing at least one note collection.
-    links: RwLock<HashMap<VolumeId, VolumeLinkIndex>>,
+    pub(crate) links: RwLock<HashMap<VolumeId, VolumeLinkIndex>>,
+    /// K3 sidecar annotations (`annotations.sqlite`), opened on first use.
+    pub(crate) annotations: Mutex<AnnotState>,
 }
 
 impl IndexManager {
@@ -62,6 +65,7 @@ impl IndexManager {
             partitions: RwLock::new(HashMap::new()),
             content_indices: RwLock::new(HashMap::new()),
             links: RwLock::new(HashMap::new()),
+            annotations: Mutex::new(AnnotState::Unopened),
         }
     }
 
@@ -247,6 +251,9 @@ impl IndexManager {
         if snap_needed {
             self.persist_volume(&info.id)?;
         }
+        if stats.added > 0 || stats.updated > 0 || stats.removed > 0 {
+            self.reconcile_annotations(&info.id);
+        }
 
         Ok(stats)
     }
@@ -338,6 +345,7 @@ impl IndexManager {
             }
             drop(cguard);
             self.links_upsert(volume_id, &record, &root);
+            self.annot_seen(volume_id, &record, &root);
         }
     }
 
@@ -355,6 +363,7 @@ impl IndexManager {
             }
         }
         self.links_remove(volume_id, rel_path);
+        self.annot_gone(volume_id, rel_path, false);
     }
 
     /// Remove an entire directory subtree (dir + all indexed descendants) from both Tier 1 and Tier 2.
@@ -376,6 +385,7 @@ impl IndexManager {
             }
         }
         self.links_remove(volume_id, rel_dir_prefix);
+        self.annot_gone(volume_id, rel_dir_prefix, true);
         removed_paths.len()
     }
 
@@ -731,57 +741,6 @@ impl IndexManager {
             .ok_or_else(|| not_in_collection(from))
     }
 
-    /// Tag counts for the collection containing `scope`, or for all collections.
-    pub fn tags(&self, scope: Option<&Path>) -> Result<Vec<TagCount>> {
-        let mut merged: HashMap<String, TagCount> = HashMap::new();
-        let mut add = |list: Vec<TagCount>| {
-            for t in list {
-                merged
-                    .entry(t.tag.to_lowercase())
-                    .and_modify(|e| e.count += t.count)
-                    .or_insert(t);
-            }
-        };
-        match scope {
-            Some(path) => {
-                let (info, rel) = self.locate_required(path)?;
-                let lguard = self.links.read();
-                let li = lguard.get(&info.id).ok_or_else(|| not_in_collection(path))?;
-                let root = li.collection_root_of(&rel).ok_or_else(|| not_in_collection(path))?;
-                add(li.tags(Some(&root)));
-            }
-            None => {
-                for li in self.links.read().values() {
-                    add(li.tags(None));
-                }
-            }
-        }
-        let mut out: Vec<TagCount> = merged.into_values().collect();
-        out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
-        Ok(out)
-    }
-
-    /// Full paths of notes tagged `tag` (nested `tag/child` included).
-    pub fn notes_by_tag(&self, tag: &str, scope: Option<&Path>) -> Result<Vec<String>> {
-        if let Some(path) = scope {
-            let (info, rel) = self.locate_required(path)?;
-            let lguard = self.links.read();
-            let li = lguard.get(&info.id).ok_or_else(|| not_in_collection(path))?;
-            let root = li.collection_root_of(&rel).ok_or_else(|| not_in_collection(path))?;
-            return Ok(li.notes_with_tag(&info, tag, Some(&root)));
-        }
-        let pguard = self.partitions.read();
-        let lguard = self.links.read();
-        let mut out = Vec::new();
-        for (vid, li) in lguard.iter() {
-            if let Some(p) = pguard.get(vid) {
-                out.extend(li.notes_with_tag(&p.info, tag, None));
-            }
-        }
-        out.sort();
-        Ok(out)
-    }
-
     fn restore_links(&self, vol_ids: &[VolumeId]) {
         let pguard = self.partitions.read();
         let mut lguard = self.links.write();
@@ -981,7 +940,7 @@ fn volume_matches_query(info: &VolumeInfo, query: &Query) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use magni_core::{DriveKind, FilesystemKind, LinkTarget};
+    use magni_core::{DriveKind, FilesystemKind, ImportMode, LinkTarget};
 
     fn walk(root: &Path, dir: &Path, out: &mut Vec<FileRecord>) {
         for e in std::fs::read_dir(dir).unwrap() {
@@ -1107,6 +1066,94 @@ mod tests {
         mgr.set_collection(&notes, false).unwrap();
         assert_eq!(mgr.collections().len(), 1);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn annotations_follow_files_and_merge_with_note_tags() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mymagni-annot-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let root = tmp.join("data_root");
+        let vault = root.join("Vault");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(root.join("Docs")).unwrap();
+        std::fs::write(vault.join("Plan.md"), "---\ntags: [work]\n---\n# Plan\n").unwrap();
+        std::fs::write(root.join("Docs/report.pdf"), "pdf body unique 42").unwrap();
+
+        let data = tmp.join("data");
+        let mgr = IndexManager::new(data.clone());
+        let vol = folder_volume(&root);
+        let mut records = Vec::new();
+        walk(&root, &root, &mut records);
+        mgr.upsert_volume_scan(vol.clone(), records, true).unwrap();
+        mgr.index_volume_links(&vol.id).unwrap();
+
+        // Reading never creates the database.
+        let report = root.join("Docs").join("report.pdf");
+        assert!(mgr.annotations(&report).unwrap().is_empty());
+        assert!(!mgr.annotations_path().exists());
+
+        // User tag on a note merges with its frontmatter tag (counted once per file).
+        let plan = vault.join("Plan.md");
+        let fa = mgr.add_tags(&plan, &["Work".into(), "review".into()]).unwrap();
+        assert_eq!(fa.tags, vec!["review", "Work"]);
+        assert_eq!(fa.file_tags, vec!["work"]);
+        assert_eq!(fa.all_tags(), vec!["review", "Work"]);
+        // Wrong path casing still finds the indexed (canonical) file.
+        let upper = PathBuf::from(plan.to_string_lossy().to_uppercase());
+        assert_eq!(mgr.annotations(&upper).unwrap().rel_path, "Vault/Plan.md");
+
+        mgr.add_tags(&report, &["work".into(), "finance/2026".into()]).unwrap();
+        mgr.set_note(&report, Some("check page 3")).unwrap();
+        let tags = mgr.tags(None).unwrap();
+        let count = |t: &str| tags.iter().find(|c| c.tag.eq_ignore_ascii_case(t)).map(|c| c.count);
+        assert_eq!(count("work"), Some(2), "{tags:?}");
+        assert_eq!(count("finance/2026"), Some(1));
+        assert_eq!(mgr.notes_by_tag("finance", None).unwrap().len(), 1, "nested");
+        assert_eq!(mgr.notes_by_tag("work", None).unwrap().len(), 2);
+        // Scoped to the vault: only the note.
+        assert_eq!(mgr.notes_by_tag("work", Some(&plan)).unwrap().len(), 1);
+        // Scoped to a plain folder.
+        assert_eq!(mgr.tags(Some(&root.join("Docs"))).unwrap().len(), 2);
+
+        // Rename via watcher events: remove + upsert at a new path re-links by content hash.
+        let moved = root.join("Docs").join("Q3 report.pdf");
+        std::fs::rename(&report, &moved).unwrap();
+        mgr.remove_file(&vol.id, "Docs/report.pdf");
+        assert_eq!(mgr.missing_annotations().unwrap().len(), 1);
+        let md = std::fs::metadata(&moved).unwrap();
+        mgr.upsert_file(
+            &vol.id,
+            FileRecord { rel_path: "Docs/Q3 report.pdf".into(), size: md.len(), mtime_ms: 5, is_dir: false },
+        );
+        let fa = mgr.annotations(&moved).unwrap();
+        assert_eq!(fa.note.unwrap().body, "check page 3");
+        assert!(mgr.missing_annotations().unwrap().is_empty());
+
+        // Move while the app was closed: a full rescan re-links.
+        let moved2 = root.join("archive.pdf");
+        std::fs::rename(&moved, &moved2).unwrap();
+        let mut records = Vec::new();
+        walk(&root, &root, &mut records);
+        mgr.upsert_volume_scan(vol.clone(), records, true).unwrap();
+        assert_eq!(mgr.annotations(&moved2).unwrap().tags.len(), 2);
+
+        // Persisted: a fresh manager sees the same data; export/import round-trips.
+        let mgr2 = IndexManager::new(data.clone());
+        mgr2.load_from_disk().unwrap();
+        mgr2.sync_mounted_volumes(&[]);
+        assert_eq!(mgr2.annotations(&moved2).unwrap().tags.len(), 2);
+        let json = mgr2.export_annotations().unwrap();
+        mgr2.import_annotations("{\"format\":\"mymagni-annotations\",\"schema_version\":1,\"exported_ms\":0,\"files\":[],\"saved_searches\":[]}", ImportMode::Replace).unwrap();
+        assert!(mgr2.annotations(&moved2).unwrap().is_empty());
+        let st = mgr2.import_annotations(&json, ImportMode::Merge).unwrap();
+        assert_eq!(st.files, 2);
+        assert_eq!(mgr2.annotations(&moved2).unwrap().tags.len(), 2);
+
+        mgr2.put_saved_search("pdfs", "ext:pdf", Some("filename".into()), None).unwrap();
+        assert_eq!(mgr2.saved_searches().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
