@@ -47,3 +47,88 @@
 5. **Phase 5:** Pure-Rust **GPUI** Desktop Spotlight App (`crates/magni-app`) — frameless GPU-rendered search overlay, global hotkey, system tray, `uniform_list` virtualized context snippets, native preview pane, and settings/index dashboard.
 6. **Phase 6:** Local ONNX semantic embeddings + `usearch` HNSW + hybrid RRF search.
 7. **Phase 7:** Full-scale benchmarks (1M files / 20GB corpus), crash-recovery testing, Windows installer.
+
+---
+
+# Knowledge Engine Roadmap (K1–K6)
+
+MyMagni grows from machine-wide search into a **local knowledge engine**: it indexes, links, annotates and semantically searches files. **Viewing and editing are delegated to [MyMD](../../mymd)**.
+
+## Ground Rules
+
+- MyMagni never writes to user files; all knowledge-layer data lives in MyMagni's data dir.
+- MyMD never builds its own index; it is a thin client of `magnid`.
+- MyMD stays fully functional when `magnid` is not running (engine-backed panels hide).
+- Both apps release independently, so the IPC protocol is versioned (`Hello { proto_version }` handshake).
+
+## Decisions
+
+| # | Topic | Decision |
+| :--- | :--- | :--- |
+| D1 | Link resolution scope | **Per collection.** A collection is a user-designated root, or any folder containing `.obsidian/` or `logseq/`. Names never resolve across collections. |
+| D2 | Annotation store | **SQLite** (`rusqlite`, bundled) behind a storage trait. The schema is backend-neutral so the engine can be swapped later without changing the data model. |
+| D3 | Opening files in MyMD | **Always a new MyMD window** (`mymd <path> --line N`); no single-instance forwarding. |
+| D4 | Embedding model | **Multilingual** INT8 ONNX model (must handle zh-TW / CJK well). |
+| D5 | MCP server timing | **After** hybrid semantic search (K4). |
+
+## K1 — Link Graph (engine) · L — ✅ implemented (branch `k1-link-graph`)
+
+- New `magni-index/src/links/` module; Markdown parsing at index time:
+  - `[text](path.md)`, `[[name]]`, `[[name|alias]]`, `[[name#heading]]`, `![[embed]]`.
+  - YAML frontmatter `title`, `aliases`, `tags`; inline `#tags`; headings (for `#heading` targets).
+- Collections (D1). Resolution order (Obsidian-compatible): relative/explicit path → shortest unique basename → frontmatter alias. Ambiguities are reported, not guessed.
+- Per-volume `links.bin` next to existing partitions: forward links (source → target, line, kind) + reverse index. Unresolved links are kept by normalized name and auto-resolve when the target appears.
+- Incremental via existing `IndexManager::upsert_file` / `remove_file` / `remove_dir_prefix`. Links are resolved **on demand** (never cached), so moving a note keeps its name-based links working, links to not-yet-existing notes resolve the moment the target appears, and renaming a file breaks links that still name the old file (MyMagni never rewrites user files; fixing link text is MyMD's job).
+- App-internal folders (`.obsidian/`, `.trash/`, `logseq/` incl. `logseq/bak/`) are excluded from the graph.
+- IPC: `Hello`, `Backlinks { path }`, `Outlinks { path }`, `ResolveLink { from, name }`, `Tags { collection }`, `ByTag { tag }`.
+- CLI: `magni links|backlinks|tags <path>`.
+- **Acceptance:** 10K-note fixture graph builds < 2 s; backlink query < 5 ms; save → updated backlinks < 200 ms.
+- **Measured (release, Windows 11):** 10K notes / 50 MB parsed in ~325 ms (warm cache; first read of freshly written files is dominated by Defender scanning); unchanged rescan 0 parsed / ~200 ms; typical backlink query ~0.1 ms; live edit → backlinks visible after the watcher debounce (< 1 s end-to-end via `magnid`).
+- **Shipped surface:** `magni-core::links` (shared types), `magni-index::links` (`parse`, `index`, persistence at `<data>/links/<volume>.links`), IPC protocol v2 (`PROTO_VERSION = 2`; `Hello`, `Backlinks`, `Outlinks`, `ResolveLink`, `CompleteLink`, `Tags`, `ByTag`, `ListCollections`, `SetCollection`), CLI `magni backlinks | links | tags [--tag] | collections [add|remove]`, `IndexStatus.link_collections / link_notes`.
+
+## K2 — MyMD Integration v1 · M
+
+- Split protocol types out of `magni-ipc` into a lightweight client crate (serde + bincode + sync Named Pipe, **no tokio**) to protect MyMD's small binary size.
+- MyMD:
+  - CLI `path:line[:col]` / `--line N`.
+  - `[[wikilink]]` rendering, click-through, and `[[` completion via `ResolveLink`.
+  - **Backlinks** sidebar tab beside Files / Outline; hidden when daemon is unreachable.
+- MyMagni: setting "Open Markdown with: MyMD / system default" (MyMD detected via install path); Markdown hits open in a **new** MyMD window at the hit line (D3).
+- **Acceptance:** clicking a hit opens MyMD at the right line; Backlinks update live while editing.
+
+## K3 — Sidecar Annotations · M
+
+- **Storage abstraction (D2):**
+  - `AnnotationStore` trait in a new `magni-annot` crate exposing domain operations only (no SQL leaks into callers).
+  - Canonical, versioned schema defined once (entities, fields, keys, indexes) in a backend-neutral form; `SqliteStore` is the first implementation.
+  - Schema migrations are numbered and backend-agnostic in intent; each backend implements them.
+  - Lossless JSON export/import of the full schema doubles as backup and as the migration path between backends.
+  - A conformance test suite runs against every `AnnotationStore` implementation.
+- **Identity:** blake3 content hash + `(VolumeId, rel_path)`; survives moves/renames, re-links after edits via path.
+- **Entities:** tags (merged with frontmatter tags), file notes, highlights (text-quote + position anchors, W3C-annotation style), saved searches / smart collections.
+- **UI:** tag chips + note field in MyMagni preview pane; MyMD displays tags (read-only for now).
+
+## K4 — Hybrid Semantic Search (supersedes Phase 6) · L
+
+- Chunking aligned to Markdown headings and existing `[Page N]` / `[Sheet: X]` / `[Slide N]` anchors so every hit has a precise citation.
+- Multilingual INT8 ONNX embeddings via `ort` (D4); `usearch` HNSW; Reciprocal Rank Fusion with lexical results.
+- Opt-in per collection/folder; throttled on battery and under load; mmap'd vectors to respect the < 150 MB idle RAM target.
+- `Related { path | text }` = semantic neighbours ∪ link-graph neighbours → **Related** tab in MyMD.
+
+## K5 — MCP Server · S
+
+- `magni mcp` stdio server proxying to `magnid`.
+- Read-only tools: `search`, `read_chunk`, `backlinks`, `related`, `tags`.
+- Only explicitly exposed collections are visible; all results cite path + line/page.
+
+## K6 — Ask with Citations (optional) · M
+
+- Q&A over retrieved chunks from K4, with BYO API key or a local model; every answer cites its source chunks.
+
+## Cross-Cutting
+
+- Fixture collection: wikilinks, aliases, name collisions, CJK names, renames, unresolved links.
+- Protocol version checks in both apps.
+- `en` + `zh-TW` strings for every new UI surface.
+
+**Order:** K1 → K2 → (K3 ∥ K4) → K5 → K6.

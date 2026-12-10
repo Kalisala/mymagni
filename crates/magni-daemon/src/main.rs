@@ -10,7 +10,7 @@ use magni_fs::{
 };
 use magni_index::IndexManager;
 use magni_ipc::usn::{UsnRequest, UsnResponse, send_usn_request};
-use magni_ipc::{IndexSummary, IpcRequest, IpcResponse, read_frame, write_frame};
+use magni_ipc::{IndexSummary, IpcRequest, IpcResponse, PROTO_VERSION, read_frame, write_frame};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,6 +125,19 @@ async fn main() -> Result<()> {
                             state_bg.index.remove_file(&change.volume_id, &rel_path);
                         }
                     }
+                }
+            })?;
+    }
+
+    // Catch up note collections edited while the daemon was down (only changed notes are parsed).
+    {
+        let state_links = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("magni-links-catchup".into())
+            .spawn(move || {
+                state_links.index.index_all_links();
+                if let Err(err) = state_links.index.save_dirty_links(None) {
+                    warn!(error = %err, "failed saving link graphs");
                 }
             })?;
     }
@@ -358,6 +371,7 @@ async fn index_root_async(
                                 scan_elapsed_ms: batch.elapsed_ms,
                                 scan_backend: backend_name.to_string(),
                                 content: None,
+                                links: None,
                             })
                         })
                         .await?;
@@ -476,6 +490,19 @@ async fn index_root_async(
             None
         };
 
+        let links = match state.index.index_volume_links(&vol_info.id) {
+            Ok(stats) => {
+                if let Err(err) = state.index.save_dirty_links(Some(&vol_info.id)) {
+                    warn!(volume = %vol_info.id, error = %err, "failed saving link graph");
+                }
+                Some(stats)
+            }
+            Err(err) => {
+                warn!(volume = %vol_info.id, error = %err, "link indexing failed");
+                None
+            }
+        };
+
         if watch && state.watch_enabled {
             if let Some(mp) = vol_info.mount_point.clone() {
                 if let Err(err) = state.watchers.watch_volume(vol_info.id.clone(), mp) {
@@ -493,6 +520,7 @@ async fn index_root_async(
             scan_elapsed_ms,
             scan_backend,
             content,
+            links,
         })
     })
     .await?
@@ -561,6 +589,53 @@ async fn handle_request(state: Arc<DaemonState>, req: IpcRequest) -> IpcResponse
                 ),
             }
         }
+        IpcRequest::Hello { client, proto_version } => {
+            info!(client = %client, client_proto = proto_version, "client hello");
+            IpcResponse::Hello {
+                proto_version: PROTO_VERSION,
+                server_version: env!("CARGO_PKG_VERSION").to_string(),
+            }
+        }
+        IpcRequest::Backlinks { path } => {
+            blocking(state, move |s| s.index.backlinks(&path).map(IpcResponse::Backlinks)).await
+        }
+        IpcRequest::Outlinks { path } => {
+            blocking(state, move |s| s.index.outlinks(&path).map(IpcResponse::Outlinks)).await
+        }
+        IpcRequest::ResolveLink { from, target } => {
+            blocking(state, move |s| {
+                s.index.resolve_link(&from, &target).map(IpcResponse::LinkTarget)
+            })
+            .await
+        }
+        IpcRequest::CompleteLink { from, prefix, limit } => {
+            blocking(state, move |s| {
+                s.index
+                    .complete_link(&from, &prefix, limit.clamp(1, 500))
+                    .map(IpcResponse::Completions)
+            })
+            .await
+        }
+        IpcRequest::Tags { scope } => {
+            blocking(state, move |s| s.index.tags(scope.as_deref()).map(IpcResponse::Tags)).await
+        }
+        IpcRequest::ByTag { tag, scope } => {
+            blocking(state, move |s| {
+                s.index
+                    .notes_by_tag(&tag, scope.as_deref())
+                    .map(IpcResponse::Notes)
+            })
+            .await
+        }
+        IpcRequest::ListCollections => IpcResponse::Collections(state.index.collections()),
+        IpcRequest::SetCollection { path, enabled } => {
+            blocking(state, move |s| {
+                s.index
+                    .set_collection(&path, enabled)
+                    .map(IpcResponse::LinksIndexed)
+            })
+            .await
+        }
         IpcRequest::Shutdown => {
             state.shutdown_flag.store(true, Ordering::SeqCst);
             state.shutdown_notify.notify_waiters();
@@ -568,6 +643,22 @@ async fn handle_request(state: Arc<DaemonState>, req: IpcRequest) -> IpcResponse
                 message: "shutting down magnid".to_string(),
             }
         }
+    }
+}
+
+/// Run an index call on the blocking pool and map errors into `IpcResponse::Error`.
+async fn blocking<F>(state: Arc<DaemonState>, f: F) -> IpcResponse
+where
+    F: FnOnce(&DaemonState) -> Result<IpcResponse> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || f(&state)).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => IpcResponse::Error {
+            message: e.to_string(),
+        },
+        Err(e) => IpcResponse::Error {
+            message: format!("task failed: {e}"),
+        },
     }
 }
 

@@ -140,6 +140,15 @@ impl StandaloneRuntime {
             }
         }
 
+        // Catch up note collections edited while the app was closed.
+        let mgr_links = Arc::clone(&mgr);
+        let _ = std::thread::Builder::new()
+            .name("magni-app-links-catchup".into())
+            .spawn(move || {
+                mgr_links.index_all_links();
+                let _ = mgr_links.save_dirty_links(None);
+            });
+
         let mgr_bg = Arc::clone(&mgr);
         let _ = std::thread::Builder::new()
             .name("magni-app-live-watch".into())
@@ -738,6 +747,11 @@ fn run_index_path(
 
     if let Some(cursor) = pre_scan_bookmark {
         let _ = st.usn_cursors.save(&cursor);
+    }
+
+    // K1 link graph: detect note collections and parse new/changed notes.
+    if st.mgr.index_volume_links(&vol.id).is_ok() {
+        let _ = st.mgr.save_dirty_links(Some(&vol.id));
     }
 
     st.ensure_watching_all_online();

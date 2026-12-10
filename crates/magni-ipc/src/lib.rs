@@ -1,13 +1,20 @@
 pub mod usn;
 
 use anyhow::{Context, Result, bail};
-use magni_core::{Query, SearchResponse, VolumeId, VolumeInfo};
-use magni_index::{ContentBatchStats, IndexStatus};
+use magni_core::{
+    BacklinksResponse, CollectionInfo, LinkCompletion, LinkTarget, OutlinksResponse, Query,
+    SearchResponse, TagCount, VolumeId, VolumeInfo,
+};
+use magni_index::{ContentBatchStats, IndexStatus, LinkBatchStats};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+/// IPC protocol version. Bump when requests/responses change incompatibly.
+/// v1: original search/index protocol. v2: `Hello` handshake + K1 link-graph requests.
+pub const PROTO_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
@@ -26,6 +33,24 @@ pub enum IpcRequest {
     /// Release watcher handles and mark volume offline while retaining its searchable index.
     PrepareEject { volume_id: VolumeId },
     Shutdown,
+
+    /// Version handshake; clients (e.g. MyMD) send this first and degrade gracefully.
+    Hello { client: String, proto_version: u32 },
+    /// Files whose links resolve to `path` (notes and attachments alike).
+    Backlinks { path: PathBuf },
+    /// Links written in the note at `path`, each resolved within its collection.
+    Outlinks { path: PathBuf },
+    /// Resolve a wiki target (`Name#heading|alias`) as if written in `from`.
+    ResolveLink { from: PathBuf, target: String },
+    /// `[[` completion candidates for the note being edited at `from`.
+    CompleteLink { from: PathBuf, prefix: String, limit: usize },
+    /// Tag counts for the collection containing `scope`, or all collections.
+    Tags { scope: Option<PathBuf> },
+    /// Notes tagged `tag` (nested tags included).
+    ByTag { tag: String, scope: Option<PathBuf> },
+    ListCollections,
+    /// Add (`enabled = true`) or remove a manual note collection rooted at `path`.
+    SetCollection { path: PathBuf, enabled: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +63,8 @@ pub struct IndexSummary {
     pub scan_elapsed_ms: u64,
     pub scan_backend: String,
     pub content: Option<ContentBatchStats>,
+    #[serde(default)]
+    pub links: Option<LinkBatchStats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +79,16 @@ pub enum IpcResponse {
     Indexed(IndexSummary),
     Ack { message: String },
     Error { message: String },
+
+    Hello { proto_version: u32, server_version: String },
+    Backlinks(BacklinksResponse),
+    Outlinks(OutlinksResponse),
+    LinkTarget(LinkTarget),
+    Completions(Vec<LinkCompletion>),
+    Tags(Vec<TagCount>),
+    Notes(Vec<String>),
+    Collections(Vec<CollectionInfo>),
+    LinksIndexed(LinkBatchStats),
 }
 
 pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<()>

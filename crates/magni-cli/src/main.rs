@@ -1,14 +1,14 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use magni_core::{
-    DriveKind, FileRecord, FilesystemKind, IgnoreRules, MagniConfig, OnlineFilter, Query,
-    QueryMode, SearchResponse, VolumeId, VolumeInfo,
+    DriveKind, FileRecord, FilesystemKind, IgnoreRules, LinkTarget, MagniConfig, OnlineFilter,
+    Query, QueryMode, SearchResponse, VolumeId, VolumeInfo,
 };
 use magni_fs::ntfs::{DEFAULT_USN_PIPE, UsnCursorStore, query_usn_journal_direct};
 use magni_fs::{discover_mounted_volumes, inspect_root, scan_root};
 use magni_index::{ContentBatchStats, IndexManager};
 use magni_ipc::usn::{UsnRequest, UsnResponse, send_usn_request};
-use magni_ipc::{IpcRequest, IpcResponse, send_request};
+use magni_ipc::{IpcRequest, IpcResponse, PROTO_VERSION, send_request};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -160,6 +160,33 @@ enum Commands {
     /// Show daemon and Tier 1 / Tier 2 index statistics.
     Status,
 
+    /// Show which notes link to a note or attachment (backlinks).
+    Backlinks {
+        /// Note or attachment path.
+        path: PathBuf,
+    },
+
+    /// Show the links written in a note and where each one resolves.
+    Links {
+        /// Note path.
+        path: PathBuf,
+    },
+
+    /// List tags across all note collections (or the one containing PATH).
+    Tags {
+        /// Any path inside a collection, to limit the listing to that collection.
+        path: Option<PathBuf>,
+        /// List the notes carrying this tag (nested tags included) instead of tag counts.
+        #[arg(long)]
+        tag: Option<String>,
+    },
+
+    /// List note collections, or add / remove a manual one.
+    Collections {
+        #[command(subcommand)]
+        action: Option<CollectionCommands>,
+    },
+
     /// Stop the running `magnid` daemon.
     Stop,
 
@@ -196,6 +223,14 @@ enum Commands {
         #[arg(short = 'C', long, default_value_t = 2)]
         context: usize,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum CollectionCommands {
+    /// Treat a folder as a note collection (links resolve inside it).
+    Add { path: PathBuf },
+    /// Stop treating a manually added folder as a note collection.
+    Remove { path: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -370,6 +405,9 @@ async fn main() -> Result<()> {
                             if let Some(c) = s.content {
                                 print_content_batch_stats(&c);
                             }
+                            if let Some(l) = s.links {
+                                print_link_batch_stats(&l);
+                            }
                             return Ok(());
                         }
                         IpcResponse::Error { message } => bail!(message),
@@ -404,6 +442,9 @@ async fn main() -> Result<()> {
                 let cstats = mgr.index_volume_content(&vol.id, root_path, &records)?;
                 print_content_batch_stats(&cstats);
             }
+            let lstats = mgr.index_volume_links(&vol.id)?;
+            mgr.save_dirty_links(Some(&vol.id))?;
+            print_link_batch_stats(&lstats);
         }
 
         Commands::Compact => {
@@ -613,6 +654,10 @@ async fn main() -> Result<()> {
                 s.cached_text_docs,
                 format_size(s.cached_text_bytes)
             );
+            println!(
+                "Link graph:      {} collection(s) | {} note(s)",
+                s.link_collections, s.link_notes
+            );
             println!("Data dir:        {}", s.data_dir.display());
         }
 
@@ -622,6 +667,124 @@ async fn main() -> Result<()> {
                 IpcResponse::Ack { message } => println!("{message}"),
                 IpcResponse::Error { message } => bail!(message),
                 other => println!("{other:?}"),
+            }
+        }
+
+        Commands::Backlinks { path } => {
+            let req = IpcRequest::Backlinks { path: absolute(&path) };
+            match links_request(&config, cli.standalone, req).await? {
+                IpcResponse::Backlinks(r) => {
+                    println!(
+                        "{} backlink(s) to {}  [collection {}] in {} µs",
+                        r.backlinks.len(),
+                        r.full_path,
+                        r.collection_root,
+                        r.elapsed_us
+                    );
+                    for b in &r.backlinks {
+                        println!(
+                            "  {}:{}:{}  {}",
+                            b.source_full_path, b.link.line, b.link.col, b.link.context
+                        );
+                    }
+                }
+                other => unexpected(other)?,
+            }
+        }
+
+        Commands::Links { path } => {
+            let req = IpcRequest::Outlinks { path: absolute(&path) };
+            match links_request(&config, cli.standalone, req).await? {
+                IpcResponse::Outlinks(r) => {
+                    println!(
+                        "{} link(s) in {}  [collection {}] in {} µs",
+                        r.links.len(),
+                        r.full_path,
+                        r.collection_root,
+                        r.elapsed_us
+                    );
+                    for o in &r.links {
+                        let written = match &o.link.anchor {
+                            Some(a) => format!("{}#{a}", o.link.target),
+                            None => o.link.target.clone(),
+                        };
+                        let target = match &o.target {
+                            LinkTarget::Resolved { full_path, .. } => format!("-> {full_path}"),
+                            LinkTarget::Ambiguous { candidates } => {
+                                format!("AMBIGUOUS: {}", candidates.join(" | "))
+                            }
+                            LinkTarget::Unresolved => "UNRESOLVED".to_string(),
+                        };
+                        println!(
+                            "  {:>5}:{:<3} {:?} {}  {}",
+                            o.link.line, o.link.col, o.link.kind, written, target
+                        );
+                    }
+                }
+                other => unexpected(other)?,
+            }
+        }
+
+        Commands::Tags { path, tag } => {
+            let scope = path.as_deref().map(absolute);
+            let req = match tag {
+                Some(tag) => IpcRequest::ByTag { tag, scope },
+                None => IpcRequest::Tags { scope },
+            };
+            match links_request(&config, cli.standalone, req).await? {
+                IpcResponse::Tags(tags) => {
+                    if tags.is_empty() {
+                        println!("(no tags)");
+                    }
+                    for t in tags {
+                        println!("  {:>6}  #{}", t.count, t.tag);
+                    }
+                }
+                IpcResponse::Notes(notes) => {
+                    println!("{} note(s)", notes.len());
+                    for n in notes {
+                        println!("  {n}");
+                    }
+                }
+                other => unexpected(other)?,
+            }
+        }
+
+        Commands::Collections { action } => {
+            let req = match &action {
+                None => IpcRequest::ListCollections,
+                Some(CollectionCommands::Add { path }) => IpcRequest::SetCollection {
+                    path: absolute(path),
+                    enabled: true,
+                },
+                Some(CollectionCommands::Remove { path }) => IpcRequest::SetCollection {
+                    path: absolute(path),
+                    enabled: false,
+                },
+            };
+            match links_request(&config, cli.standalone, req).await? {
+                IpcResponse::Collections(cols) => {
+                    if cols.is_empty() {
+                        println!(
+                            "(no note collections — index a folder containing .obsidian/ or logseq/, or run `magni collections add <folder>`)"
+                        );
+                    }
+                    for c in cols {
+                        println!(
+                            "  {:<9} {:<7} {:>6} notes {:>7} files  {}",
+                            format!("{:?}", c.kind),
+                            if c.online { "online" } else { "offline" },
+                            c.notes,
+                            c.files,
+                            c.root_full_path
+                        );
+                    }
+                }
+                IpcResponse::LinksIndexed(s) => println!(
+                    "Updated: {} collection(s), {} note(s) on this volume ({} parsed in {} ms)",
+                    s.collections, s.notes, s.parsed, s.elapsed_ms
+                ),
+                other => unexpected(other)?,
             }
         }
 
@@ -671,6 +834,74 @@ fn search_standalone(config: &MagniConfig, query: &Query) -> Result<SearchRespon
     Ok(mgr.search(query))
 }
 
+fn absolute(path: &std::path::Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn unexpected(resp: IpcResponse) -> Result<()> {
+    match resp {
+        IpcResponse::Error { message } => bail!(message),
+        other => bail!("unexpected response: {other:?}"),
+    }
+}
+
+/// Send a link-graph request to `magnid`, falling back to the persisted index when the daemon is
+/// not running (or is too old to understand link requests).
+async fn links_request(
+    config: &MagniConfig,
+    standalone: bool,
+    req: IpcRequest,
+) -> Result<IpcResponse> {
+    if !standalone {
+        let hello = IpcRequest::Hello {
+            client: "magni-cli".into(),
+            proto_version: PROTO_VERSION,
+        };
+        if let Ok(IpcResponse::Hello { proto_version, .. }) =
+            send_request(&config.pipe_name, &hello).await
+        {
+            if proto_version >= 2 {
+                return send_request(&config.pipe_name, &req).await;
+            }
+        }
+    }
+    links_standalone(config, req)
+}
+
+fn links_standalone(config: &MagniConfig, req: IpcRequest) -> Result<IpcResponse> {
+    let mgr = IndexManager::new(config.data_dir.clone());
+    mgr.load_from_disk()?;
+    let mounted: Vec<_> = discover_mounted_volumes()
+        .into_iter()
+        .map(|d| d.info)
+        .collect();
+    mgr.sync_mounted_volumes(&mounted);
+    let resp = match req {
+        IpcRequest::Backlinks { path } => IpcResponse::Backlinks(mgr.backlinks(&path)?),
+        IpcRequest::Outlinks { path } => IpcResponse::Outlinks(mgr.outlinks(&path)?),
+        IpcRequest::ResolveLink { from, target } => {
+            IpcResponse::LinkTarget(mgr.resolve_link(&from, &target)?)
+        }
+        IpcRequest::CompleteLink {
+            from,
+            prefix,
+            limit,
+        } => IpcResponse::Completions(mgr.complete_link(&from, &prefix, limit)?),
+        IpcRequest::Tags { scope } => IpcResponse::Tags(mgr.tags(scope.as_deref())?),
+        IpcRequest::ByTag { tag, scope } => {
+            IpcResponse::Notes(mgr.notes_by_tag(&tag, scope.as_deref())?)
+        }
+        IpcRequest::ListCollections => IpcResponse::Collections(mgr.collections()),
+        IpcRequest::SetCollection { path, enabled } => {
+            let stats = mgr.set_collection(&path, enabled)?;
+            mgr.save_dirty_links(None)?;
+            IpcResponse::LinksIndexed(stats)
+        }
+        other => bail!("not a link request: {other:?}"),
+    };
+    Ok(resp)
+}
+
 fn load_volumes_standalone(config: &MagniConfig) -> Result<Vec<VolumeInfo>> {
     let mgr = IndexManager::new(config.data_dir.clone());
     mgr.load_from_disk()?;
@@ -680,6 +911,15 @@ fn load_volumes_standalone(config: &MagniConfig) -> Result<Vec<VolumeInfo>> {
         .collect();
     mgr.sync_mounted_volumes(&mounted);
     Ok(mgr.list_volumes())
+}
+
+fn print_link_batch_stats(l: &magni_index::LinkBatchStats) {
+    if l.collections > 0 {
+        println!(
+            "  Link graph: {} collection(s), {} note(s), {} parsed in {} ms",
+            l.collections, l.notes, l.parsed, l.elapsed_ms
+        );
+    }
 }
 
 fn print_content_batch_stats(c: &ContentBatchStats) {

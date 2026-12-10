@@ -1,13 +1,15 @@
 use crate::content::{
     CompiledMatcher, ContentBatchStats, TrigramPlan, VolumeContentIndex,
 };
+use crate::links::{self, LinkBatchStats, ParsedNote, VolumeLinkIndex};
 use crate::partition::{DeltaStats, VolumePartition};
 use crate::persistence;
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use chrono::Utc;
 use magni_core::{
-    DriveKind, FileRecord, OnlineFilter, Query, QueryMode, SearchHit, SearchResponse, SortOrder,
-    VolumeId, VolumeInfo,
+    BacklinksResponse, CollectionInfo, DriveKind, FileRecord, LinkCompletion, LinkTarget,
+    OnlineFilter, OutlinksResponse, Query, QueryMode, SearchHit, SearchResponse, SortOrder,
+    TagCount, VolumeId, VolumeInfo,
 };
 use parking_lot::RwLock;
 use rayon::prelude::*;
@@ -29,6 +31,12 @@ pub struct IndexStatus {
     pub cached_text_docs: usize,
     pub cached_text_bytes: u64,
     pub data_dir: PathBuf,
+    /// Note collections (Obsidian / Logseq / manual) tracked by the K1 link graph.
+    #[serde(default)]
+    pub link_collections: usize,
+    /// Markdown notes parsed into the link graph.
+    #[serde(default)]
+    pub link_notes: u64,
 }
 
 /// Thread-safe coordinator over Tier 1 (per-volume RAM filename partitions)
@@ -38,6 +46,8 @@ pub struct IndexManager {
     max_content_file_bytes: u64,
     partitions: RwLock<HashMap<VolumeId, VolumePartition>>,
     content_indices: RwLock<HashMap<VolumeId, VolumeContentIndex>>,
+    /// K1 link graph, only for volumes containing at least one note collection.
+    links: RwLock<HashMap<VolumeId, VolumeLinkIndex>>,
 }
 
 impl IndexManager {
@@ -51,6 +61,7 @@ impl IndexManager {
             max_content_file_bytes,
             partitions: RwLock::new(HashMap::new()),
             content_indices: RwLock::new(HashMap::new()),
+            links: RwLock::new(HashMap::new()),
         }
     }
 
@@ -66,6 +77,8 @@ impl IndexManager {
                 guard.insert(part.info.id.clone(), part);
             }
         }
+
+        self.restore_links(&vol_ids);
 
         // Open existing Tier 2 mmap'd content indices for each loaded volume (near-zero idle RAM).
         let mut content_guard = self.content_indices.write();
@@ -161,18 +174,25 @@ impl IndexManager {
         if cache_dir.exists() {
             let _ = std::fs::remove_dir_all(cache_dir);
         }
+        self.links.write().remove(volume_id);
+        let links_file = links::links_path(&self.data_dir, volume_id);
+        if links_file.exists() {
+            let _ = std::fs::remove_file(links_file);
+        }
 
         Ok(removed_t1 || removed_t2)
     }
 
     /// Flush all pending L0 content shards and persist manifests (called on daemon shutdown).
     pub fn flush_all(&self) -> Result<()> {
-        let mut cguard = self.content_indices.write();
-        for cidx in cguard.values_mut() {
-            cidx.flush_l0()?;
-            cidx.save_manifest()?;
+        {
+            let mut cguard = self.content_indices.write();
+            for cidx in cguard.values_mut() {
+                cidx.flush_l0()?;
+                cidx.save_manifest()?;
+            }
         }
-        Ok(())
+        self.save_dirty_links(None)
     }
 
     /// Compact all Tier 2 content indices (merges shards & purges tombstones).
@@ -286,11 +306,13 @@ impl IndexManager {
     }
 
     pub fn persist_volume(&self, volume_id: &VolumeId) -> Result<()> {
-        let guard = self.partitions.read();
-        if let Some(part) = guard.get(volume_id) {
-            persistence::save_partition(&self.data_dir, part)?;
+        {
+            let guard = self.partitions.read();
+            if let Some(part) = guard.get(volume_id) {
+                persistence::save_partition(&self.data_dir, part)?;
+            }
         }
-        Ok(())
+        self.save_dirty_links(Some(volume_id))
     }
 
     pub fn upsert_file(&self, volume_id: &VolumeId, record: FileRecord) {
@@ -314,6 +336,8 @@ impl IndexManager {
                     tracing::warn!(volume = %volume_id, path = %record.rel_path, error = %err, "live content upsert failed");
                 }
             }
+            drop(cguard);
+            self.links_upsert(volume_id, &record, &root);
         }
     }
 
@@ -324,10 +348,13 @@ impl IndexManager {
                 part.remove_by_rel_path(rel_path);
             }
         }
-        let mut cguard = self.content_indices.write();
-        if let Some(cidx) = cguard.get_mut(volume_id) {
-            cidx.remove_file(rel_path);
+        {
+            let mut cguard = self.content_indices.write();
+            if let Some(cidx) = cguard.get_mut(volume_id) {
+                cidx.remove_file(rel_path);
+            }
         }
+        self.links_remove(volume_id, rel_path);
     }
 
     /// Remove an entire directory subtree (dir + all indexed descendants) from both Tier 1 and Tier 2.
@@ -348,6 +375,7 @@ impl IndexManager {
                 }
             }
         }
+        self.links_remove(volume_id, rel_dir_prefix);
         removed_paths.len()
     }
 
@@ -416,7 +444,16 @@ impl IndexManager {
             cached_text_bytes += st.cached_text_bytes;
         }
 
+        let (link_collections, link_notes) = {
+            let lguard = self.links.read();
+            lguard.values().fold((0usize, 0u64), |(c, n), li| {
+                (c + li.collection_count(), n + li.note_count() as u64)
+            })
+        };
+
         IndexStatus {
+            link_collections,
+            link_notes,
             total_files,
             total_volumes: online_volumes + offline_volumes,
             online_volumes,
@@ -528,6 +565,354 @@ impl IndexManager {
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// K1 link graph
+// -------------------------------------------------------------------------------------------------
+
+impl IndexManager {
+    /// Re-detect collections and (re)parse new or changed notes of a volume. Call after a scan.
+    /// Unchanged notes (same size + mtime) are not re-read, so this is cheap on rescans.
+    pub fn index_volume_links(&self, volume_id: &VolumeId) -> Result<LinkBatchStats> {
+        let start = Instant::now();
+        let (records, root) = {
+            let guard = self.partitions.read();
+            let Some(part) = guard.get(volume_id) else {
+                return Ok(LinkBatchStats::default());
+            };
+            (part.export_records(), part.info.mount_point.clone())
+        };
+
+        let todo = {
+            let mut lguard = self.links.write();
+            let idx = match lguard.remove(volume_id) {
+                Some(existing) => existing,
+                None => self.load_or_new_links(volume_id),
+            };
+            let mut idx = idx;
+            let todo = idx.rebuild(&records);
+            if idx.has_collections() {
+                lguard.insert(volume_id.clone(), idx);
+            } else {
+                let stale = links::links_path(&self.data_dir, volume_id);
+                if stale.exists() {
+                    let _ = std::fs::remove_file(stale);
+                }
+                return Ok(LinkBatchStats {
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    ..Default::default()
+                });
+            }
+            todo
+        };
+
+        // Lock-free parallel read + parse (offline volumes keep their last parsed state).
+        let parsed: Vec<(FileRecord, ParsedNote)> = match &root {
+            Some(root) => todo
+                .par_iter()
+                .filter_map(|rec| {
+                    links::read_and_parse(&root.join(&rec.rel_path)).map(|p| (rec.clone(), p))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let parsed_count = parsed.len();
+
+        let mut lguard = self.links.write();
+        let Some(idx) = lguard.get_mut(volume_id) else {
+            return Ok(LinkBatchStats::default());
+        };
+        for (rec, note) in parsed {
+            idx.apply_parsed(&rec, note);
+        }
+        Ok(LinkBatchStats {
+            collections: idx.collection_count(),
+            notes: idx.note_count(),
+            parsed: parsed_count,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Re-run link indexing for every online volume that has (or may have) collections.
+    pub fn index_all_links(&self) {
+        let vids: Vec<VolumeId> = self
+            .partitions
+            .read()
+            .values()
+            .filter(|p| p.info.online)
+            .map(|p| p.info.id.clone())
+            .collect();
+        for vid in vids {
+            if let Err(err) = self.index_volume_links(&vid) {
+                tracing::warn!(volume = %vid, error = %err, "link indexing failed");
+            }
+        }
+    }
+
+    /// Designate (or un-designate) a folder as a manual note collection.
+    pub fn set_collection(&self, path: &Path, enabled: bool) -> Result<LinkBatchStats> {
+        let (info, rel) = self
+            .locate(path)
+            .ok_or_else(|| anyhow!("{} is not inside an indexed folder or drive", path.display()))?;
+        let changed = {
+            let mut lguard = self.links.write();
+            let idx = match lguard.remove(&info.id) {
+                Some(existing) => existing,
+                None => self.load_or_new_links(&info.id),
+            };
+            let mut idx = idx;
+            let changed = idx.set_manual_root(&rel, enabled);
+            lguard.insert(info.id.clone(), idx);
+            changed
+        };
+        let stats = self.index_volume_links(&info.id)?;
+        if changed {
+            self.save_dirty_links(Some(&info.id))?;
+        }
+        Ok(stats)
+    }
+
+    pub fn collections(&self) -> Vec<CollectionInfo> {
+        let pguard = self.partitions.read();
+        let lguard = self.links.read();
+        let mut out: Vec<CollectionInfo> = lguard
+            .iter()
+            .filter_map(|(vid, li)| pguard.get(vid).map(|p| li.collections_info(&p.info)))
+            .flatten()
+            .collect();
+        out.sort_by(|a, b| a.root_full_path.cmp(&b.root_full_path));
+        out
+    }
+
+    pub fn backlinks(&self, path: &Path) -> Result<BacklinksResponse> {
+        let start = Instant::now();
+        let (info, rel) = self.locate_required(path)?;
+        let lguard = self.links.read();
+        let li = lguard.get(&info.id).ok_or_else(|| not_in_collection(path))?;
+        let root = li.collection_root_of(&rel).ok_or_else(|| not_in_collection(path))?;
+        let backlinks = li.backlinks(&info, &rel).unwrap_or_default();
+        Ok(BacklinksResponse {
+            full_path: info.resolve_path(&li.canonical(&rel).unwrap_or(rel)),
+            collection_root: info.resolve_path(&root),
+            backlinks,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        })
+    }
+
+    pub fn outlinks(&self, path: &Path) -> Result<OutlinksResponse> {
+        let start = Instant::now();
+        let (info, rel) = self.locate_required(path)?;
+        let lguard = self.links.read();
+        let li = lguard.get(&info.id).ok_or_else(|| not_in_collection(path))?;
+        let root = li.collection_root_of(&rel).ok_or_else(|| not_in_collection(path))?;
+        let links = li.outlinks(&info, &rel).unwrap_or_default();
+        Ok(OutlinksResponse {
+            full_path: info.resolve_path(&li.canonical(&rel).unwrap_or(rel)),
+            collection_root: info.resolve_path(&root),
+            links,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        })
+    }
+
+    /// Resolve a wiki-style target (`Name#heading|alias`) as if written inside `from`.
+    pub fn resolve_link(&self, from: &Path, target: &str) -> Result<LinkTarget> {
+        let (info, rel) = self.locate_required(from)?;
+        let lguard = self.links.read();
+        let li = lguard.get(&info.id).ok_or_else(|| not_in_collection(from))?;
+        li.resolve_raw(&info, &rel, target)
+            .ok_or_else(|| not_in_collection(from))
+    }
+
+    /// `[[` completion candidates for a note being edited at `from`.
+    pub fn complete_link(&self, from: &Path, prefix: &str, limit: usize) -> Result<Vec<LinkCompletion>> {
+        let (info, rel) = self.locate_required(from)?;
+        let lguard = self.links.read();
+        let li = lguard.get(&info.id).ok_or_else(|| not_in_collection(from))?;
+        li.complete(&info, &rel, prefix, limit)
+            .ok_or_else(|| not_in_collection(from))
+    }
+
+    /// Tag counts for the collection containing `scope`, or for all collections.
+    pub fn tags(&self, scope: Option<&Path>) -> Result<Vec<TagCount>> {
+        let mut merged: HashMap<String, TagCount> = HashMap::new();
+        let mut add = |list: Vec<TagCount>| {
+            for t in list {
+                merged
+                    .entry(t.tag.to_lowercase())
+                    .and_modify(|e| e.count += t.count)
+                    .or_insert(t);
+            }
+        };
+        match scope {
+            Some(path) => {
+                let (info, rel) = self.locate_required(path)?;
+                let lguard = self.links.read();
+                let li = lguard.get(&info.id).ok_or_else(|| not_in_collection(path))?;
+                let root = li.collection_root_of(&rel).ok_or_else(|| not_in_collection(path))?;
+                add(li.tags(Some(&root)));
+            }
+            None => {
+                for li in self.links.read().values() {
+                    add(li.tags(None));
+                }
+            }
+        }
+        let mut out: Vec<TagCount> = merged.into_values().collect();
+        out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+        Ok(out)
+    }
+
+    /// Full paths of notes tagged `tag` (nested `tag/child` included).
+    pub fn notes_by_tag(&self, tag: &str, scope: Option<&Path>) -> Result<Vec<String>> {
+        if let Some(path) = scope {
+            let (info, rel) = self.locate_required(path)?;
+            let lguard = self.links.read();
+            let li = lguard.get(&info.id).ok_or_else(|| not_in_collection(path))?;
+            let root = li.collection_root_of(&rel).ok_or_else(|| not_in_collection(path))?;
+            return Ok(li.notes_with_tag(&info, tag, Some(&root)));
+        }
+        let pguard = self.partitions.read();
+        let lguard = self.links.read();
+        let mut out = Vec::new();
+        for (vid, li) in lguard.iter() {
+            if let Some(p) = pguard.get(vid) {
+                out.extend(li.notes_with_tag(&p.info, tag, None));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn restore_links(&self, vol_ids: &[VolumeId]) {
+        let pguard = self.partitions.read();
+        let mut lguard = self.links.write();
+        for vid in vol_ids {
+            let Some(part) = pguard.get(vid) else { continue };
+            let mut idx = self.load_or_new_links(vid);
+            // Volumes load offline: rebuild maps from persisted notes, parse later on rescan.
+            let _ = idx.rebuild(&part.export_records());
+            if idx.has_collections() {
+                lguard.insert(vid.clone(), idx);
+            }
+        }
+    }
+
+    fn load_or_new_links(&self, volume_id: &VolumeId) -> VolumeLinkIndex {
+        match links::load_links(&self.data_dir, volume_id) {
+            Ok(Some(idx)) => idx,
+            Ok(None) => VolumeLinkIndex::new(volume_id.clone()),
+            Err(err) => {
+                tracing::warn!(volume = %volume_id, error = %err, "discarding unreadable link snapshot");
+                VolumeLinkIndex::new(volume_id.clone())
+            }
+        }
+    }
+
+    /// Persist link graphs that changed since the last save (`None` = all volumes).
+    pub fn save_dirty_links(&self, only: Option<&VolumeId>) -> Result<()> {
+        let mut lguard = self.links.write();
+        for (vid, li) in lguard.iter_mut() {
+            if only.is_some_and(|o| o != vid) || !li.is_dirty() {
+                continue;
+            }
+            links::save_links(&self.data_dir, li)?;
+            li.mark_clean();
+        }
+        Ok(())
+    }
+
+    fn links_upsert(&self, volume_id: &VolumeId, record: &FileRecord, root: &Path) {
+        if VolumeLinkIndex::is_marker_path(&record.rel_path) {
+            if let Err(err) = self.index_volume_links(volume_id) {
+                tracing::warn!(volume = %volume_id, error = %err, "link re-indexing failed");
+            }
+            return;
+        }
+        let needs_parse = match self.links.write().get_mut(volume_id) {
+            Some(li) => li.upsert_file(record),
+            None => return,
+        };
+        if !needs_parse {
+            return;
+        }
+        let Some(parsed) = links::read_and_parse(&root.join(&record.rel_path)) else {
+            return;
+        };
+        if let Some(li) = self.links.write().get_mut(volume_id) {
+            li.apply_parsed(record, parsed);
+        }
+    }
+
+    fn links_remove(&self, volume_id: &VolumeId, rel_path: &str) {
+        let needs_rebuild = {
+            let mut lguard = self.links.write();
+            let Some(li) = lguard.get_mut(volume_id) else {
+                return;
+            };
+            let affects_root = li.removes_root(rel_path);
+            li.remove_path(rel_path);
+            affects_root || VolumeLinkIndex::is_marker_path(rel_path)
+        };
+        if needs_rebuild {
+            if let Err(err) = self.index_volume_links(volume_id) {
+                tracing::warn!(volume = %volume_id, error = %err, "link re-indexing failed");
+            }
+        }
+    }
+
+    fn locate_required(&self, path: &Path) -> Result<(VolumeInfo, String)> {
+        self.locate(path)
+            .ok_or_else(|| anyhow!("{} is not inside an indexed folder or drive", path.display()))
+    }
+
+    /// Map an absolute path to (volume, forward-slash rel path). The deepest matching volume
+    /// root wins (a folder root inside an indexed drive); online volumes win ties.
+    pub fn locate(&self, path: &Path) -> Option<(VolumeInfo, String)> {
+        let p = path.to_string_lossy().replace('\\', "/");
+        let p = p.trim_end_matches('/');
+        let guard = self.partitions.read();
+        let mut best: Option<(usize, bool, &VolumeInfo, String)> = None;
+        for part in guard.values() {
+            let base_path = part
+                .info
+                .mount_point
+                .as_ref()
+                .unwrap_or(&part.info.last_mount_point);
+            let base = base_path.to_string_lossy().replace('\\', "/");
+            let base = base.trim_end_matches('/');
+            if base.is_empty() || p.len() < base.len() || !p.is_char_boundary(base.len()) {
+                continue;
+            }
+            if !p[..base.len()].eq_ignore_ascii_case(base) {
+                continue;
+            }
+            let rel = if p.len() == base.len() {
+                String::new()
+            } else if p.as_bytes()[base.len()] == b'/' {
+                p[base.len() + 1..].to_string()
+            } else {
+                continue;
+            };
+            let better = match &best {
+                None => true,
+                Some((len, online, _, _)) => {
+                    base.len() > *len || (base.len() == *len && part.info.online && !*online)
+                }
+            };
+            if better {
+                best = Some((base.len(), part.info.online, &part.info, rel));
+            }
+        }
+        best.map(|(_, _, info, rel)| (info.clone(), rel))
+    }
+}
+
+fn not_in_collection(path: &Path) -> anyhow::Error {
+    anyhow!(
+        "{} is not inside a note collection (a folder with .obsidian/ or logseq/, or one added with `magni collections add`)",
+        path.display()
+    )
+}
+
 fn sort_hits(hits: &mut [SearchHit], order: SortOrder, prefer_match_count: bool) {
     match order {
         SortOrder::Relevance => hits.sort_by(|a, b| {
@@ -596,7 +981,134 @@ fn volume_matches_query(info: &VolumeInfo, query: &Query) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use magni_core::{DriveKind, FilesystemKind};
+    use magni_core::{DriveKind, FilesystemKind, LinkTarget};
+
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<FileRecord>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let p = e.path();
+            let meta = e.metadata().unwrap();
+            let rel = p
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(FileRecord {
+                rel_path: rel,
+                size: meta.len(),
+                mtime_ms: meta
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+                is_dir: meta.is_dir(),
+            });
+            if meta.is_dir() {
+                walk(root, &p, out);
+            }
+        }
+    }
+
+    fn folder_volume(root: &Path) -> VolumeInfo {
+        VolumeInfo {
+            id: VolumeId::from_root_path(root),
+            label: String::new(),
+            filesystem: FilesystemKind::Ntfs,
+            drive_kind: DriveKind::Folder,
+            serial_number: None,
+            mount_point: Some(root.to_path_buf()),
+            last_mount_point: root.to_path_buf(),
+            online: true,
+            indexed_files: 0,
+            last_indexed_ms: 0,
+        }
+    }
+
+    #[test]
+    fn link_graph_end_to_end_live_updates_and_persistence() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mymagni-links-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let root = tmp.join("data_root");
+        let vault = root.join("Vault");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(vault.join("Projects")).unwrap();
+        std::fs::write(vault.join("Projects/Plan.md"), "---\naliases: [Roadmap]\n---\n# Plan\n").unwrap();
+        std::fs::write(vault.join("Daily.md"), "Work on [[Plan]] and [[Roadmap#Q1]] #work\n").unwrap();
+        std::fs::write(root.join("loose.md"), "[[Plan]]").unwrap(); // outside the vault
+
+        let data = tmp.join("data");
+        let mgr = IndexManager::new(data.clone());
+        let vol = folder_volume(&root);
+        let mut records = Vec::new();
+        walk(&root, &root, &mut records);
+        mgr.upsert_volume_scan(vol.clone(), records, true).unwrap();
+        let stats = mgr.index_volume_links(&vol.id).unwrap();
+        assert_eq!((stats.collections, stats.notes, stats.parsed), (1, 2, 2));
+
+        let plan = vault.join("Projects").join("Plan.md");
+        let bl = mgr.backlinks(&plan).unwrap();
+        assert_eq!(bl.backlinks.len(), 2);
+        assert!(bl.backlinks.iter().all(|b| b.source_rel_path == "Vault/Daily.md"));
+        assert!(mgr.backlinks(&root.join("loose.md")).is_err());
+        assert_eq!(mgr.collections().len(), 1);
+        assert_eq!(mgr.tags(None).unwrap()[0].tag, "work");
+
+        // Live edit: Daily now links to a brand-new note.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(vault.join("Daily.md"), "Only [[Ideas]] now\n").unwrap();
+        std::fs::write(vault.join("Ideas.md"), "").unwrap();
+        let t0 = Instant::now();
+        for name in ["Daily.md", "Ideas.md"] {
+            let meta = std::fs::metadata(vault.join(name)).unwrap();
+            mgr.upsert_file(
+                &vol.id,
+                FileRecord {
+                    rel_path: format!("Vault/{name}"),
+                    size: meta.len(),
+                    mtime_ms: Utc::now().timestamp_millis(),
+                    is_dir: false,
+                },
+            );
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+        assert!(mgr.backlinks(&plan).unwrap().backlinks.is_empty());
+        assert_eq!(mgr.backlinks(&vault.join("Ideas.md")).unwrap().backlinks.len(), 1);
+
+        // Deleting the target makes the link unresolved again.
+        mgr.remove_file(&vol.id, "Vault/Ideas.md");
+        let out = mgr.outlinks(&vault.join("Daily.md")).unwrap();
+        assert_eq!(out.links[0].target, LinkTarget::Unresolved);
+
+        // Persist, reload offline: the graph is still queryable without touching the files.
+        mgr.persist_volume(&vol.id).unwrap();
+        mgr.flush_all().unwrap();
+        let mgr2 = IndexManager::new(data.clone());
+        mgr2.load_from_disk().unwrap();
+        mgr2.sync_mounted_volumes(&[]);
+        assert_eq!(mgr2.status().link_notes, 2);
+        assert_eq!(mgr2.outlinks(&vault.join("Daily.md")).unwrap().links.len(), 1);
+
+        // Manual collection on a folder without markers.
+        let notes = root.join("Notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("a.md"), "[[b]]").unwrap();
+        std::fs::write(notes.join("b.md"), "").unwrap();
+        let mut records = Vec::new();
+        walk(&root, &root, &mut records);
+        mgr.upsert_volume_scan(vol.clone(), records, true).unwrap();
+        mgr.index_volume_links(&vol.id).unwrap();
+        assert!(mgr.backlinks(&notes.join("b.md")).is_err());
+        mgr.set_collection(&notes, true).unwrap();
+        assert_eq!(mgr.backlinks(&notes.join("b.md")).unwrap().backlinks.len(), 1);
+        assert_eq!(mgr.collections().len(), 2);
+        mgr.set_collection(&notes, false).unwrap();
+        assert_eq!(mgr.collections().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn persists_offline_exfat_and_remaps_drive_letter() {
