@@ -1,8 +1,28 @@
 use crate::i18n::Locale;
 use crate::theme::ThemeMode;
+use magni_core::{McpConfig, mcp_config_path};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub fn load_mcp_config(data_dir: &Path) -> McpConfig {
+    fs::read(mcp_config_path(data_dir))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_mcp_config(cfg: &McpConfig, data_dir: &Path) -> Result<(), String> {
+    let path = mcp_config_path(data_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("failed creating dir: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| format!("serialize mcp.json: {e}"))?;
+    fs::write(&tmp, bytes).map_err(|e| format!("write mcp.json: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("commit mcp.json: {e}"))?;
+    Ok(())
+}
 
 const PREFS_FILE_NAME: &str = "ui_prefs.json";
 

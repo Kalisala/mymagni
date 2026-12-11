@@ -6,7 +6,7 @@ use crate::backend::{
 use crate::textfield::TextField;
 use crate::i18n::Locale;
 use crate::map::KnowledgeMapState;
-use crate::prefs::UiPrefs;
+use crate::prefs::{UiPrefs, load_mcp_config, save_mcp_config};
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::tray::{TrayEvent, TrayHandle};
 use chrono::{DateTime, Local, TimeZone, Utc};
@@ -22,8 +22,8 @@ use gpui::{
 };
 use magni_core::{
     FileAnnotations, FileCategory, GraphEdgeKind, GraphNodeKind, KnowledgeMapOptions, MagniConfig,
-    ModelState, OnlineFilter, Query, QueryMode, SearchHit, SemanticStatus, SizeConstraint,
-    SortOrder, TypeFilter, VolumeInfo,
+    McpConfig, ModelState, OnlineFilter, Query, QueryMode, SearchHit, SemanticStatus,
+    SizeConstraint, SortOrder, TypeFilter, VolumeInfo, normalize_mcp_key,
 };
 use magni_index::IndexStatus;
 use std::ops::Range;
@@ -251,6 +251,7 @@ pub struct MagniAppView {
     daemon_connected: bool,
     status: Option<IndexStatus>,
     semantic_status: Option<SemanticStatus>,
+    mcp_config: McpConfig,
     volumes: Vec<VolumeInfo>,
     active_watchers: usize,
     indexing_progress: Option<IndexingProgressState>,
@@ -317,6 +318,7 @@ impl MagniAppView {
         );
 
         let ask_config = magni_ask::AskConfig::load_effective(&data_dir);
+        let mcp_config = load_mcp_config(&data_dir);
         let mut view = Self {
             focus_handle,
             data_dir,
@@ -359,6 +361,7 @@ impl MagniAppView {
             daemon_connected: false,
             status: None,
             semantic_status: None,
+            mcp_config,
             volumes: Vec::new(),
             active_watchers: 0,
             indexing_progress: None,
@@ -1474,12 +1477,65 @@ impl MagniAppView {
         cx.notify();
     }
 
+    fn toggle_mcp_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let mut cfg = load_mcp_config(&self.data_dir);
+        if cfg.is_directly_exposed(&path) {
+            cfg.unexpose(&path);
+        } else {
+            cfg.expose(path);
+        }
+        if let Err(err) = save_mcp_config(&cfg, &self.data_dir) {
+            self.toast_msg = Some(err);
+        } else {
+            self.mcp_config = cfg;
+        }
+        cx.notify();
+    }
+
+    fn unexpose_mcp_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let mut cfg = load_mcp_config(&self.data_dir);
+        cfg.unexpose(&path);
+        if let Err(err) = save_mcp_config(&cfg, &self.data_dir) {
+            self.toast_msg = Some(err);
+        } else {
+            self.mcp_config = cfg;
+        }
+        cx.notify();
+    }
+
+    fn prompt_expose_mcp_subfolder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(self.locale.t().mcp_subfolder_picker_prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |view, cx| {
+                        let mut cfg = load_mcp_config(&view.data_dir);
+                        cfg.expose(path);
+                        if let Err(err) = save_mcp_config(&cfg, &view.data_dir) {
+                            view.toast_msg = Some(err);
+                        } else {
+                            view.mcp_config = cfg;
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     fn toggle_dropdown(&mut self, which: ActiveDropdown, cx: &mut Context<Self>) {
         self.open_dropdown = if self.open_dropdown == Some(which) {
             None
         } else {
             if which == ActiveDropdown::Folders {
                 self.backend.refresh_semantic_status();
+                self.mcp_config = load_mcp_config(&self.data_dir);
             }
             Some(which)
         };
@@ -3568,6 +3624,11 @@ impl MagniAppView {
                 let path_semantic = vol.mount_point.clone();
                 let online = vol.online;
                 let path_str = vol.last_mount_point.display().to_string();
+                let vol_mcp_path = vol
+                    .mount_point
+                    .clone()
+                    .unwrap_or_else(|| vol.last_mount_point.clone());
+                let mcp_enabled = self.mcp_config.is_directly_exposed(&vol_mcp_path);
                 let sem_root = self.semantic_status.as_ref().and_then(|st| {
                     let norm = normalize_path_key(&path_str);
                     st.roots
@@ -3672,6 +3733,40 @@ impl MagniAppView {
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                .child(
+                                    div()
+                                        .id(("vol-mcp", idx))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(if mcp_enabled {
+                                            rgb(p.bg_accent_emerald_tint)
+                                        } else {
+                                            rgb(p.bg_input)
+                                        })
+                                        .border_1()
+                                        .border_color(if mcp_enabled {
+                                            rgb(p.accent_emerald)
+                                        } else {
+                                            rgb(p.border_subtle)
+                                        })
+                                        .hover(move |st| {
+                                            st.border_color(rgb(p.accent_emerald))
+                                                .text_color(rgb(p.text_primary))
+                                        })
+                                        .text_xs()
+                                        .text_color(if mcp_enabled {
+                                            rgb(p.accent_emerald)
+                                        } else {
+                                            rgb(p.text_secondary)
+                                        })
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_mcp_folder(vol_mcp_path.clone(), cx);
+                                        }))
+                                        .child(if mcp_enabled { s.mcp_on } else { s.mcp_off }),
+                                )
                                 .when_some(path_semantic, |el, mp| {
                                     el.child(
                                         div()
@@ -3766,6 +3861,50 @@ impl MagniAppView {
             }
         }
 
+        // Custom MCP paths that aren't one of the top-level volume rows (e.g. exposed subfolders).
+        let vol_keys: Vec<String> = self
+            .volumes
+            .iter()
+            .map(|v| {
+                normalize_mcp_key(
+                    v.mount_point
+                        .as_deref()
+                        .unwrap_or(v.last_mount_point.as_path()),
+                )
+            })
+            .collect();
+        let extra_mcp_chips: Vec<AnyElement> = self
+            .mcp_config
+            .exposed
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                let k = normalize_mcp_key(p);
+                !vol_keys.iter().any(|vk| vk == &k)
+            })
+            .map(|(i, path)| {
+                let rm_path = path.clone();
+                let label = format!("{} ×", short_scope_name(path));
+                div()
+                    .id(("mcp-sub-chip", i))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgb(p.bg_accent_emerald_tint))
+                    .border_1()
+                    .border_color(rgb(p.accent_emerald))
+                    .text_xs()
+                    .text_color(rgb(p.accent_emerald))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.unexpose_mcp_folder(rm_path.clone(), cx);
+                    }))
+                    .child(label)
+                    .into_any_element()
+            })
+            .collect();
+        let mcp_exposed_count = self.mcp_config.exposed.len();
+
         deferred(
             anchored()
                 .snap_to_window_with_margin(px(12.0))
@@ -3773,7 +3912,7 @@ impl MagniAppView {
                 .child(
                     div()
                         .id("folders-manager-panel")
-                        .w(px(640.0))
+                        .w(px(700.0))
                         .rounded_md()
                         .bg(rgb(p.bg_dropdown))
                         .border_1()
@@ -3880,6 +4019,69 @@ impl MagniAppView {
                                 .flex()
                                 .flex_col()
                                 .children(rows),
+                        )
+                        // K5 MCP access footer (toggle subfolders + live status)
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .bg(rgb(p.bg_dropdown_header))
+                                .border_t_1()
+                                .border_color(rgb(p.border_subtle))
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(if mcp_exposed_count > 0 {
+                                                    rgb(p.accent_emerald)
+                                                } else {
+                                                    rgb(p.text_muted)
+                                                })
+                                                .truncate()
+                                                .child(loc.mcp_exposed_summary(mcp_exposed_count)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("mcp-expose-subfolder")
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(rgb(p.bg_input))
+                                                .border_1()
+                                                .border_color(rgb(p.border_subtle))
+                                                .hover(move |st| {
+                                                    st.border_color(rgb(p.accent_emerald))
+                                                        .text_color(rgb(p.text_primary))
+                                                })
+                                                .text_xs()
+                                                .text_color(rgb(p.text_secondary))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.prompt_expose_mcp_subfolder(cx);
+                                                }))
+                                                .child(s.mcp_expose_subfolder),
+                                        ),
+                                )
+                                .when(!extra_mcp_chips.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .children(extra_mcp_chips),
+                                    )
+                                }),
                         )
                         // K4 semantic status footer
                         .when_some(self.semantic_status.clone(), |el, st| {

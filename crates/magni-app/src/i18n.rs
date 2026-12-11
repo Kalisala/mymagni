@@ -583,6 +583,27 @@ impl Locale {
         }
     }
 
+    pub fn mcp_exposed_summary(self, count: usize) -> String {
+        match self {
+            Self::En => {
+                if count == 0 {
+                    self.t().mcp_footer_none.to_string()
+                } else if count == 1 {
+                    "MCP: 1 folder exposed (read-only)".to_string()
+                } else {
+                    format!("MCP: {count} folders exposed (read-only)")
+                }
+            }
+            Self::ZhTw => {
+                if count == 0 {
+                    self.t().mcp_footer_none.to_string()
+                } else {
+                    format!("MCP：已開放 {count} 個資料夾（唯讀）")
+                }
+            }
+        }
+    }
+
     pub fn map_edge_reason(self, kind: magni_core::GraphEdgeKind, weight: f32) -> String {
         match (self, kind) {
             (Self::En, magni_core::GraphEdgeKind::Link) => "Link".into(),
@@ -708,6 +729,11 @@ pub struct Strings {
     pub btn_remove: &'static str,
     pub semantic_on: &'static str,
     pub semantic_off: &'static str,
+    pub mcp_on: &'static str,
+    pub mcp_off: &'static str,
+    pub mcp_footer_none: &'static str,
+    pub mcp_expose_subfolder: &'static str,
+    pub mcp_subfolder_picker_prompt: &'static str,
     pub semantic_setup_btn: &'static str,
     pub semantic_model_missing: &'static str,
     pub semantic_model_ready: &'static str,
@@ -903,6 +929,11 @@ pub const EN: Strings = Strings {
     btn_remove: "Remove",
     semantic_on: "Semantic: On",
     semantic_off: "Semantic",
+    mcp_on: "MCP: On",
+    mcp_off: "MCP",
+    mcp_footer_none: "MCP: Off (no folders exposed)",
+    mcp_expose_subfolder: "+ Expose subfolder",
+    mcp_subfolder_picker_prompt: "Select a folder or subfolder to expose to MCP agents",
     semantic_setup_btn: "Download model (~135 MB)",
     semantic_model_missing: "Semantic model not installed",
     semantic_model_ready: "Semantic model ready",
@@ -1090,6 +1121,11 @@ pub const ZH_TW: Strings = Strings {
     btn_remove: "移除",
     semantic_on: "語意：開",
     semantic_off: "語意",
+    mcp_on: "MCP：開",
+    mcp_off: "MCP",
+    mcp_footer_none: "MCP：關閉（尚未開放資料夾）",
+    mcp_expose_subfolder: "+ 開放子資料夾",
+    mcp_subfolder_picker_prompt: "選擇要開放給 MCP 代理讀取的資料夾或子資料夾",
     semantic_setup_btn: "下載模型 (~135 MB)",
     semantic_model_missing: "尚未安裝語意模型",
     semantic_model_ready: "語意模型就緒",

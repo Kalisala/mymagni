@@ -1304,32 +1304,26 @@ async fn async_main() -> Result<()> {
 
         Commands::Mcp { expose, action } => match action {
             None => {
-                let mut roots = mcp::McpConfig::load(&config.data_dir).exposed;
-                roots.extend(expose.into_iter().map(|p| absolute(&p)));
-                let server = mcp::McpServer::new(
-                    config.clone(),
-                    cli.standalone,
-                    mcp::McpScope::from_roots(roots),
-                );
+                let extra: Vec<PathBuf> = expose.into_iter().map(|p| absolute(&p)).collect();
+                let server = mcp::McpServer::new_live(config.clone(), cli.standalone, extra);
                 server.serve_stdio().await?;
             }
             Some(McpCommands::Serve { expose: extra }) => {
-                let mut roots = mcp::McpConfig::load(&config.data_dir).exposed;
-                roots.extend(expose.into_iter().chain(extra).map(|p| absolute(&p)));
-                let server = mcp::McpServer::new(
-                    config.clone(),
-                    cli.standalone,
-                    mcp::McpScope::from_roots(roots),
-                );
+                let cli_expose: Vec<PathBuf> = expose
+                    .into_iter()
+                    .chain(extra)
+                    .map(|p| absolute(&p))
+                    .collect();
+                let server = mcp::McpServer::new_live(config.clone(), cli.standalone, cli_expose);
                 server.serve_stdio().await?;
             }
             Some(McpCommands::Status { json }) => {
-                let cfg = mcp::McpConfig::load(&config.data_dir);
+                let cfg = mcp::load_config(&config.data_dir);
                 if json {
                     println!("{}", serde_json::to_string_pretty(&cfg)?);
                 } else if cfg.exposed.is_empty() {
                     println!("No collections are exposed to MCP.");
-                    println!("Run `magni mcp expose <path>` or pass `magni mcp --expose <path>`.");
+                    println!("Toggle MCP in MyMagni's Folders menu, run `magni mcp expose <path>`, or pass `magni mcp --expose <path>`.");
                 } else {
                     println!("Exposed MCP collections ({}):", cfg.exposed.len());
                     for p in &cfg.exposed {
@@ -1342,9 +1336,9 @@ async fn async_main() -> Result<()> {
                 if !abs.exists() {
                     bail!("path does not exist: {}", abs.display());
                 }
-                let mut cfg = mcp::McpConfig::load(&config.data_dir);
+                let mut cfg = mcp::load_config(&config.data_dir);
                 let added = cfg.expose(abs.clone());
-                cfg.save(&config.data_dir)?;
+                mcp::save_config(&cfg, &config.data_dir)?;
                 if added {
                     println!("Exposed to MCP: {}", abs.display());
                 } else {
@@ -1353,9 +1347,9 @@ async fn async_main() -> Result<()> {
             }
             Some(McpCommands::Unexpose { path }) => {
                 let abs = absolute(&path);
-                let mut cfg = mcp::McpConfig::load(&config.data_dir);
+                let mut cfg = mcp::load_config(&config.data_dir);
                 let removed = cfg.unexpose(&abs);
-                cfg.save(&config.data_dir)?;
+                mcp::save_config(&cfg, &config.data_dir)?;
                 if removed {
                     println!("Removed from MCP: {}", abs.display());
                 } else {

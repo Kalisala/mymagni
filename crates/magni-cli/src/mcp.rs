@@ -12,68 +12,37 @@
 use crate::{engine_request, execute_query, parse_mode};
 use anyhow::{Context, Result, bail};
 use magni_core::{
-    BacklinksResponse, ChunkReadResult, MagniConfig, Query, QueryMode, RelatedReason,
-    RelatedResponse, SearchHit, TagCount,
+    BacklinksResponse, ChunkReadResult, MagniConfig, McpConfig, Query, QueryMode, RelatedReason,
+    RelatedResponse, SearchHit, TagCount, mcp_config_path, mcp_path_is_under as is_under,
+    normalize_mcp_key as normalize_key, resolve_clean_mcp_path as resolve_clean,
 };
 use magni_ipc::{IpcRequest, IpcResponse};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL: &str = "2025-03-26";
 const SERVER_NAME: &str = "mymagni";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Persisted MCP allowlist (`<data_dir>/mcp.json`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct McpConfig {
-    #[serde(default)]
-    pub exposed: Vec<PathBuf>,
+pub fn load_config(data_dir: &Path) -> McpConfig {
+    std::fs::read(mcp_config_path(data_dir))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
-pub fn config_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("mcp.json")
-}
-
-impl McpConfig {
-    pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(config_path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+pub fn save_config(cfg: &McpConfig, data_dir: &Path) -> Result<()> {
+    let path = mcp_config_path(data_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-
-    pub fn save(&self, data_dir: &Path) -> Result<()> {
-        let path = config_path(data_dir);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
-    }
-
-    /// Add `path` to the allowlist. Returns `true` if added, `false` if already present.
-    pub fn expose(&mut self, path: PathBuf) -> bool {
-        let key = normalize_key(&path);
-        if self.exposed.iter().any(|p| normalize_key(p) == key) {
-            return false;
-        }
-        self.exposed.push(path);
-        true
-    }
-
-    /// Remove `path` from the allowlist. Returns `true` if removed.
-    pub fn unexpose(&mut self, path: &Path) -> bool {
-        let key = normalize_key(path);
-        let before = self.exposed.len();
-        self.exposed.retain(|p| normalize_key(p) != key);
-        self.exposed.len() != before
-    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(cfg)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 /// Runtime allowlist enforcing the K5 collection exposure boundary.
@@ -139,7 +108,7 @@ impl McpScope {
     pub fn ensure_any_exposed(&self) -> Result<()> {
         if self.is_empty() {
             bail!(
-                "no collections are exposed to MCP; run `magni mcp expose <path>` or pass `--expose <path>`"
+                "no collections are exposed to MCP; toggle MCP in MyMagni's Folders menu, run `magni mcp expose <path>`, or pass `--expose <path>`"
             );
         }
         Ok(())
@@ -156,70 +125,6 @@ impl McpScope {
         }
         Ok(abs)
     }
-}
-
-/// Strip Windows `\\?\` verbatim prefix if present.
-fn strip_verbatim(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        p.to_path_buf()
-    }
-}
-
-/// Resolve `.` and `..` lexically without hitting the filesystem (safe for offline paths).
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Resolve a path cleanly: canonicalize if it exists on disk (resolving symlinks/junctions),
-/// otherwise make absolute and lexically resolve `.` / `..`.
-fn resolve_clean(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return strip_verbatim(&canon);
-    }
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    normalize_lexical(&strip_verbatim(&abs))
-}
-
-/// Normalized comparison key: forward slashes, no trailing slash, case-folded on Windows.
-fn normalize_key(path: &Path) -> String {
-    let clean = resolve_clean(path);
-    let mut s = clean.to_string_lossy().replace('\\', "/");
-    while s.len() > 1 && s.ends_with('/') {
-        // Keep drive root like `C:/` as `C:` so `is_under("c:/foo", "c:")` works uniformly.
-        s.pop();
-    }
-    if cfg!(windows) {
-        s.to_lowercase()
-    } else {
-        s
-    }
-}
-
-fn is_under(child_key: &str, root_key: &str) -> bool {
-    if child_key == root_key {
-        return true;
-    }
-    if root_key == "/" {
-        return child_key.starts_with('/');
-    }
-    child_key
-        .strip_prefix(root_key)
-        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -252,16 +157,40 @@ fn format_citation(
 pub struct McpServer {
     config: MagniConfig,
     standalone: bool,
-    scope: McpScope,
+    /// When `Some`, uses a fixed scope (used in unit tests). When `None`, reloads
+    /// `<data_dir>/mcp.json` on each call merged with `cli_expose` so GUI/CLI toggles take effect
+    /// immediately without restarting the MCP server.
+    static_scope: Option<McpScope>,
+    cli_expose: Vec<PathBuf>,
 }
 
 impl McpServer {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(config: MagniConfig, standalone: bool, scope: McpScope) -> Self {
         Self {
             config,
             standalone,
-            scope,
+            static_scope: Some(scope),
+            cli_expose: Vec::new(),
         }
+    }
+
+    pub fn new_live(config: MagniConfig, standalone: bool, cli_expose: Vec<PathBuf>) -> Self {
+        Self {
+            config,
+            standalone,
+            static_scope: None,
+            cli_expose,
+        }
+    }
+
+    fn current_scope(&self) -> McpScope {
+        if let Some(scope) = &self.static_scope {
+            return scope.clone();
+        }
+        let mut roots = load_config(&self.config.data_dir).exposed;
+        roots.extend(self.cli_expose.iter().cloned());
+        McpScope::from_roots(roots)
     }
 
     /// Run the JSON-RPC 2.0 stdio loop until stdin reaches EOF.
@@ -335,13 +264,14 @@ impl McpServer {
         } else {
             DEFAULT_PROTOCOL
         };
-        let exposed_note = if self.scope.is_empty() {
-            "No collections are exposed yet. The user must run `magni mcp expose <path>` or pass `--expose <path>`.".to_string()
+        let scope = self.current_scope();
+        let exposed_note = if scope.is_empty() {
+            "No collections are exposed yet. Toggle MCP in MyMagni's Folders menu, run `magni mcp expose <path>`, or pass `--expose <path>`.".to_string()
         } else {
             format!(
                 "Read-only access scoped to {} exposed root(s): {}. Every result cites path + line or page/heading anchor.",
-                self.scope.roots().len(),
-                self.scope.root_strings().join(", ")
+                scope.roots().len(),
+                scope.root_strings().join(", ")
             )
         };
         Ok(json!({
@@ -534,7 +464,8 @@ impl McpServer {
     // ---------------------------------------------------------------- tools
 
     async fn tool_search(&self, args: &Value) -> Result<Value> {
-        self.scope.ensure_any_exposed()?;
+        let scope = self.current_scope();
+        scope.ensure_any_exposed()?;
         let raw_query = args
             .get("query")
             .and_then(Value::as_str)
@@ -558,7 +489,7 @@ impl McpServer {
             .clamp(0, 5) as usize;
 
         let sub_scope = match args.get("scope").and_then(Value::as_str) {
-            Some(s) if !s.trim().is_empty() => Some(self.scope.ensure_exposed(Path::new(s))?),
+            Some(s) if !s.trim().is_empty() => Some(scope.ensure_exposed(Path::new(s))?),
             _ => None,
         };
         let sub_scope_key = sub_scope.as_deref().map(normalize_key);
@@ -589,7 +520,7 @@ impl McpServer {
         let mut hits_json = Vec::new();
         for hit in resp.hits {
             let p = Path::new(&hit.full_path);
-            if !self.scope.is_exposed(p) {
+            if !scope.is_exposed(p) {
                 continue;
             }
             if let Some(sk) = &sub_scope_key {
@@ -606,7 +537,7 @@ impl McpServer {
         Ok(json!({
             "query": raw_query,
             "mode": mode_str,
-            "exposed_roots": self.scope.root_strings(),
+            "exposed_roots": scope.root_strings(),
             "count": hits_json.len(),
             "elapsed_ms": (resp.elapsed_us as f64 / 1000.0 * 100.0).round() / 100.0,
             "hits": hits_json
@@ -614,13 +545,14 @@ impl McpServer {
     }
 
     async fn tool_read_chunk(&self, args: &Value) -> Result<Value> {
+        let scope = self.current_scope();
         let raw_path = args
             .get("path")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .context("`path` is required")?;
-        let path = self.scope.ensure_exposed(Path::new(raw_path))?;
+        let path = scope.ensure_exposed(Path::new(raw_path))?;
         let start_line = args
             .get("line")
             .and_then(Value::as_u64)
@@ -657,13 +589,14 @@ impl McpServer {
     }
 
     async fn tool_backlinks(&self, args: &Value) -> Result<Value> {
+        let scope = self.current_scope();
         let raw_path = args
             .get("path")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .context("`path` is required")?;
-        let path = self.scope.ensure_exposed(Path::new(raw_path))?;
+        let path = scope.ensure_exposed(Path::new(raw_path))?;
         let resp = engine_request(
             &self.config,
             self.standalone,
@@ -678,7 +611,7 @@ impl McpServer {
         let items: Vec<Value> = bl
             .backlinks
             .into_iter()
-            .filter(|b| self.scope.is_exposed(Path::new(&b.source_full_path)))
+            .filter(|b| scope.is_exposed(Path::new(&b.source_full_path)))
             .map(|b| {
                 let citation = format_citation(
                     &b.source_full_path,
@@ -704,9 +637,10 @@ impl McpServer {
     }
 
     async fn tool_related(&self, args: &Value) -> Result<Value> {
-        self.scope.ensure_any_exposed()?;
+        let scope = self.current_scope();
+        scope.ensure_any_exposed()?;
         let path = match args.get("path").and_then(Value::as_str) {
-            Some(p) if !p.trim().is_empty() => Some(self.scope.ensure_exposed(Path::new(p))?),
+            Some(p) if !p.trim().is_empty() => Some(scope.ensure_exposed(Path::new(p))?),
             _ => None,
         };
         let text = args
@@ -742,7 +676,7 @@ impl McpServer {
         let items: Vec<Value> = rel
             .items
             .into_iter()
-            .filter(|it| self.scope.is_exposed(Path::new(&it.full_path)))
+            .filter(|it| scope.is_exposed(Path::new(&it.full_path)))
             .take(limit)
             .map(|it| {
                 let reasons: Vec<&str> = it
@@ -775,10 +709,11 @@ impl McpServer {
     }
 
     async fn tool_tags(&self, args: &Value) -> Result<Value> {
-        self.scope.ensure_any_exposed()?;
+        let scope = self.current_scope();
+        scope.ensure_any_exposed()?;
         let scopes: Vec<PathBuf> = match args.get("scope").and_then(Value::as_str) {
-            Some(s) if !s.trim().is_empty() => vec![self.scope.ensure_exposed(Path::new(s))?],
-            _ => self.scope.roots().to_vec(),
+            Some(s) if !s.trim().is_empty() => vec![scope.ensure_exposed(Path::new(s))?],
+            _ => scope.roots().to_vec(),
         };
 
         if let Some(tag) = args
@@ -802,7 +737,7 @@ impl McpServer {
                 match resp {
                     IpcResponse::Notes(notes) => {
                         for n in notes {
-                            if !self.scope.is_exposed(Path::new(&n)) {
+                            if !scope.is_exposed(Path::new(&n)) {
                                 continue;
                             }
                             let key = normalize_key(Path::new(&n));
@@ -1008,20 +943,20 @@ mod tests {
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
 
-        let mut cfg = McpConfig::load(dir.path());
+        let mut cfg = load_config(dir.path());
         assert!(cfg.exposed.is_empty());
         assert!(cfg.expose(a.clone()));
         assert!(!cfg.expose(a.clone())); // duplicate ignored
         assert!(cfg.expose(b.clone()));
-        cfg.save(dir.path()).unwrap();
+        save_config(&cfg, dir.path()).unwrap();
 
-        let reloaded = McpConfig::load(dir.path());
+        let reloaded = load_config(dir.path());
         assert_eq!(reloaded.exposed.len(), 2);
         let mut reloaded = reloaded;
         assert!(reloaded.unexpose(&a));
         assert!(!reloaded.unexpose(&a));
-        reloaded.save(dir.path()).unwrap();
-        assert_eq!(McpConfig::load(dir.path()).exposed.len(), 1);
+        save_config(&reloaded, dir.path()).unwrap();
+        assert_eq!(load_config(dir.path()).exposed.len(), 1);
     }
 
     #[tokio::test]
@@ -1186,7 +1121,7 @@ mod tests {
         assert!(res["files"][0]["path"].as_str().unwrap().ends_with("alpha.md"));
 
         // 7. Empty allowlist fails closed.
-        let empty = McpServer::new(cfg, true, McpScope::from_roots(vec![]));
+        let empty = McpServer::new(cfg.clone(), true, McpScope::from_roots(vec![]));
         let req = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1198,5 +1133,24 @@ mod tests {
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["result"]["isError"], true);
         assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("no collections are exposed"));
+
+        // 8. Live server reloads `<data_dir>/mcp.json` on every call without restarting.
+        let live = McpServer::new_live(cfg.clone(), true, vec![]);
+        let raw = live.handle_line(&req).await.unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["result"]["isError"], true);
+
+        let mut mcfg = McpConfig::default();
+        mcfg.expose(exposed.clone());
+        save_config(&mcfg, &data_dir).unwrap();
+        let raw = live.handle_line(&req).await.unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["result"]["isError"], false);
+
+        mcfg.unexpose(&exposed);
+        save_config(&mcfg, &data_dir).unwrap();
+        let raw = live.handle_line(&req).await.unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["result"]["isError"], true);
     }
 }
