@@ -696,9 +696,18 @@ impl IndexManager {
                     continue;
                 }
             }
+            let root_scope = query
+                .map(|q| crate::manager::volume_root_scope(info, q))
+                .unwrap_or(crate::manager::VolumeRootScope::All);
+            if root_scope == crate::manager::VolumeRootScope::None {
+                continue;
+            }
             let vecs = self.vectors_mut(&mut st, &vid);
             let keep = |f: &vectors::FileEntry| {
                 if exclude.is_some_and(|(ev, er)| ev == &vid && er.eq_ignore_ascii_case(&f.rel_path)) {
+                    return false;
+                }
+                if !root_scope.allows_rel(&f.rel_path) {
                     return false;
                 }
                 query.is_none_or(|q| passes_filters(&f.rel_path, f.size, f.mtime_ms, q))
@@ -731,21 +740,22 @@ impl IndexManager {
     /// `QueryMode::Hybrid`: lexical content hits ∪ semantic hits, fused by Reciprocal Rank
     /// Fusion. Falls back to plain content search when semantic search is unavailable.
     pub(crate) fn search_hybrid(&self, query: &Query) -> magni_core::SearchResponse {
+        let text = query.terms.join(" ");
+        // Fast path: when semantic search is disabled or query has no free text, run plain content
+        // search directly without inflating `query.limit` to the fusion pool size!
+        if text.trim().is_empty() || !self.semantic_active() {
+            return self.search_content(query);
+        }
         let start = Instant::now();
         let pool = query.limit.saturating_mul(2).max(50);
         let mut lexical_q = query.clone();
         lexical_q.limit = pool;
         let mut lexical = self.search_content(&lexical_q);
-        let text = query.terms.join(" ");
-        let semantic = if text.trim().is_empty() || !self.semantic_active() {
-            Vec::new()
-        } else {
-            match self.semantic_search(&text, pool, Some(query)) {
-                Ok(s) => s,
-                Err(err) => {
-                    tracing::debug!(error = %err, "hybrid search without semantic results");
-                    Vec::new()
-                }
+        let semantic = match self.semantic_search(&text, pool, Some(query)) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::debug!(error = %err, "hybrid search without semantic results");
+                Vec::new()
             }
         };
         if semantic.is_empty() {

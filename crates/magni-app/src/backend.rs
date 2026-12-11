@@ -16,9 +16,9 @@ use magni_ipc::{IpcRequest, IpcResponse, send_request};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -329,6 +329,7 @@ pub struct SearchBackend {
     query_tx: Sender<QueryCmd>,
     indexer_tx: Sender<IndexerCmd>,
     shared_standalone: SharedStandalone,
+    spawned_daemon: Arc<AtomicBool>,
     latest_search_gen: Arc<AtomicU64>,
     latest_preview_gen: Arc<AtomicU64>,
     latest_ask_gen: Arc<AtomicU64>,
@@ -346,6 +347,8 @@ impl SearchBackend {
         let latest_ask_gen = Arc::new(AtomicU64::new(0));
         let latest_map_gen = Arc::new(AtomicU64::new(0));
         let shared_standalone: SharedStandalone = Arc::new(Mutex::new(None));
+        let spawned_daemon = Arc::new(AtomicBool::new(false));
+        let daemon_init = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
         let config_for_self = config.clone();
         let evt_for_self = evt_tx.clone();
 
@@ -354,6 +357,8 @@ impl SearchBackend {
             let cfg = config.clone();
             let evt = evt_tx.clone();
             let shared = Arc::clone(&shared_standalone);
+            let spawned = Arc::clone(&spawned_daemon);
+            let init_gate = Arc::clone(&daemon_init);
             let search_gen_bg = Arc::clone(&latest_search_gen);
             let preview_gen_bg = Arc::clone(&latest_preview_gen);
 
@@ -364,6 +369,18 @@ impl SearchBackend {
                         .enable_all()
                         .build()
                         .expect("failed creating query runtime");
+
+                    // Ensure a shared `magnid` daemon is running when installed beside `mymagni`,
+                    // so GUI, CLI, `magni mcp`, and MyMD share one warm in-RAM index.
+                    try_autostart_daemon(&rt, &cfg, &spawned);
+                    {
+                        let (lock, cv) = &*init_gate;
+                        if let Ok(mut ready) = lock.lock() {
+                            *ready = true;
+                            cv.notify_all();
+                        }
+                    }
+                    send_status_event(&rt, &cfg, &shared, &evt);
 
                     while let Ok(first_cmd) = query_rx.recv() {
                         let mut pending = vec![first_cmd];
@@ -436,10 +453,21 @@ impl SearchBackend {
             let cfg = config;
             let evt = evt_tx;
             let shared = Arc::clone(&shared_standalone);
+            let init_gate = Arc::clone(&daemon_init);
 
             std::thread::Builder::new()
                 .name("magni-ui-indexer".into())
                 .spawn(move || {
+                    let (lock, cv) = &*init_gate;
+                    if let Ok(mut ready) = lock.lock() {
+                        while !*ready {
+                            match cv.wait(ready) {
+                                Ok(g) => ready = g,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -556,6 +584,7 @@ impl SearchBackend {
                 query_tx,
                 indexer_tx,
                 shared_standalone,
+                spawned_daemon,
                 latest_search_gen,
                 latest_preview_gen,
                 latest_ask_gen,
@@ -565,10 +594,26 @@ impl SearchBackend {
         )
     }
 
-    /// Persist all dirty standalone partitions & Tier 2 shards synchronously before clean exit.
+    /// Persist all dirty standalone partitions & Tier 2 shards synchronously before clean exit,
+    /// and shut down `magnid` if this MyMagni tray session auto-started it.
     pub fn flush_for_shutdown(&self) {
         if let Some(st) = self.shared_standalone.lock().clone() {
             st.flush_now();
+        }
+        if self.spawned_daemon.swap(false, Ordering::AcqRel) {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                let pipe = self.config.pipe_name.clone();
+                let _ = rt.block_on(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        send_request(&pipe, &IpcRequest::Shutdown),
+                    )
+                    .await;
+                });
+            }
         }
     }
 
@@ -685,6 +730,69 @@ impl SearchBackend {
                 });
             });
     }
+}
+
+/// Locate a sibling `magnid` executable beside `mymagni.exe`, spawn it hidden if no daemon is
+/// already serving `config.pipe_name`, and wait until it accepts `Ping` (or exits early).
+fn try_autostart_daemon(
+    rt: &tokio::runtime::Runtime,
+    config: &MagniConfig,
+    spawned_daemon: &AtomicBool,
+) {
+    // Already running (started externally or by an earlier session)? Reuse it without taking ownership.
+    if rt.block_on(send_request(&config.pipe_name, &IpcRequest::Ping)).is_ok() {
+        return;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let daemon_name = if cfg!(windows) { "magnid.exe" } else { "magnid" };
+    let daemon_path = dir.join(daemon_name);
+    if !daemon_path.is_file() {
+        return;
+    }
+
+    let mut cmd = std::process::Command::new(&daemon_path);
+    cmd.arg("--data-dir")
+        .arg(&config.data_dir)
+        .arg("--pipe")
+        .arg(&config.pipe_name)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        tracing::warn!("failed spawning sibling {}", daemon_path.display());
+        return;
+    };
+    spawned_daemon.store(true, Ordering::Release);
+
+    // Wait up to 15 s for `magnid` to finish loading persisted snapshots and bind the named pipe.
+    // Abort immediately if the child process exits unexpectedly.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if rt.block_on(send_request(&config.pipe_name, &IpcRequest::Ping)).is_ok() {
+            tracing::info!("auto-started shared magnid at {}", daemon_path.display());
+            return;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            tracing::warn!("auto-started magnid exited early with {status}");
+            spawned_daemon.store(false, Ordering::Release);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    tracing::warn!("timed out waiting for auto-started magnid pipe; falling back to standalone");
 }
 
 fn send_status_event(

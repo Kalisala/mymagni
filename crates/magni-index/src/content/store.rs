@@ -781,22 +781,55 @@ impl VolumeContentIndex {
             return (Vec::new(), 0);
         }
 
+        let root_scope = crate::manager::volume_root_scope(vol_info, query);
+        if root_scope == crate::manager::VolumeRootScope::None {
+            return (Vec::new(), 0);
+        }
+
         let candidate_ids: Vec<u32> = match self.eval_plan(plan) {
             Some(bm) => bm.iter().collect(),
             None => self.doc_meta.keys().copied().collect(),
         };
 
-        // Apply cheap metadata filters before touching disk.
-        let filtered_docs: Vec<&ContentDocMeta> = candidate_ids
+        // Apply cheap metadata + allowed_roots filters before touching disk.
+        let mut filtered_docs: Vec<&ContentDocMeta> = candidate_ids
             .into_iter()
             .filter_map(|id| self.doc_meta.get(&id))
-            .filter(|doc| passes_metadata_filters(doc, query))
+            .filter(|doc| root_scope.allows_rel(&doc.rel_path) && passes_metadata_filters(doc, query))
             .collect();
 
         let candidates_checked = filtered_docs.len();
         if filtered_docs.is_empty() {
             return (Vec::new(), 0);
         }
+
+        // When sorting by relevance over a large candidate pool, verify the most promising files
+        // first (filename match + recency + shallower path) and stop opening extra files once we
+        // already have plenty of verified hits to fill `query.limit`.
+        let verify_cap = if query.sort_order == magni_core::SortOrder::Relevance
+            && query.limit > 0
+            && filtered_docs.len() > query.limit.saturating_mul(8)
+        {
+            let terms_lower: Vec<String> = query
+                .terms
+                .iter()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            filtered_docs.sort_unstable_by(|a, b| {
+                let name_a = a.rel_path.rsplit('/').next().unwrap_or(&a.rel_path).to_ascii_lowercase();
+                let name_b = b.rel_path.rsplit('/').next().unwrap_or(&b.rel_path).to_ascii_lowercase();
+                let hit_a = terms_lower.iter().any(|t| name_a.contains(t));
+                let hit_b = terms_lower.iter().any(|t| name_b.contains(t));
+                hit_b
+                    .cmp(&hit_a)
+                    .then_with(|| b.mtime_ms.cmp(&a.mtime_ms))
+                    .then_with(|| a.rel_path.len().cmp(&b.rel_path.len()))
+            });
+            Some(query.limit.saturating_mul(4).max(40))
+        } else {
+            None
+        };
+        let verified_count = std::sync::atomic::AtomicUsize::new(0);
 
         let vol_label = vol_info.display_name();
         let mount_root = vol_info.mount_point.as_deref();
@@ -809,6 +842,11 @@ impl VolumeContentIndex {
         let hits: Vec<SearchHit> = filtered_docs
             .par_iter()
             .filter_map(|doc| {
+                if let Some(cap) = verify_cap {
+                    if verified_count.load(std::sync::atomic::Ordering::Relaxed) >= cap {
+                        return None;
+                    }
+                }
                 let file_name = doc
                     .rel_path
                     .rsplit('/')
@@ -847,6 +885,9 @@ impl VolumeContentIndex {
 
                 let text = text_opt?;
                 let ver = matcher.verify_text(&text)?;
+                if verify_cap.is_some() {
+                    verified_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
 
                 let mut score = 20.0 + (ver.match_count.min(20) as f32) * 3.0;
                 if vol_info.online {

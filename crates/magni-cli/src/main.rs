@@ -1674,8 +1674,9 @@ async fn engine_request(
 }
 
 /// Daemon protocol version needed for a request (v2 links, v3 annotations, v4 semantic).
-fn min_proto(req: &IpcRequest) -> u32 {
+pub(crate) fn min_proto(req: &IpcRequest) -> u32 {
     match req {
+        IpcRequest::Search(_) => 1,
         IpcRequest::Backlinks { .. }
         | IpcRequest::Outlinks { .. }
         | IpcRequest::ResolveLink { .. }
@@ -1736,15 +1737,28 @@ fn print_annotations(fa: &FileAnnotations) {
     }
 }
 
-fn engine_standalone(config: &MagniConfig, req: IpcRequest) -> Result<IpcResponse> {
-    let mgr = IndexManager::new(config.data_dir.clone());
+pub(crate) fn load_standalone_manager(config: &MagniConfig) -> Result<IndexManager> {
+    let mgr = IndexManager::with_max_content_bytes(
+        config.data_dir.clone(),
+        config.max_content_file_bytes,
+    );
     mgr.load_from_disk()?;
     let mounted: Vec<_> = discover_mounted_volumes()
         .into_iter()
         .map(|d| d.info)
         .collect();
     mgr.sync_mounted_volumes(&mounted);
+    Ok(mgr)
+}
+
+fn engine_standalone(config: &MagniConfig, req: IpcRequest) -> Result<IpcResponse> {
+    let mgr = load_standalone_manager(config)?;
+    dispatch_standalone(&mgr, req)
+}
+
+pub(crate) fn dispatch_standalone(mgr: &IndexManager, req: IpcRequest) -> Result<IpcResponse> {
     let resp = match req {
+        IpcRequest::Search(q) => IpcResponse::Search(mgr.search(&q)),
         IpcRequest::Backlinks { path } => IpcResponse::Backlinks(mgr.backlinks(&path)?),
         IpcRequest::Outlinks { path } => IpcResponse::Outlinks(mgr.outlinks(&path)?),
         IpcRequest::ResolveLink { from, target } => {

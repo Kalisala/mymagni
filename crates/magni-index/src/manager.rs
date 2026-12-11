@@ -937,6 +937,77 @@ pub(crate) fn sort_hits(hits: &mut [SearchHit], order: SortOrder, prefer_match_c
     }
 }
 
+/// How `query.allowed_roots` restricts a single indexed volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VolumeRootScope {
+    /// Every file in this volume is allowed (no `allowed_roots`, or the entire volume is under an allowed root).
+    All,
+    /// No file in this volume can match `allowed_roots` (skip the entire volume).
+    None,
+    /// Only files whose forward-slash `rel_path` falls under one of these normalized relative prefixes.
+    RelPrefixes(Vec<String>),
+}
+
+impl VolumeRootScope {
+    pub(crate) fn allows_rel(&self, rel_path: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::RelPrefixes(prefixes) => {
+                let norm = if cfg!(windows) {
+                    rel_path.replace('\\', "/").to_lowercase()
+                } else {
+                    rel_path.replace('\\', "/")
+                };
+                prefixes
+                    .iter()
+                    .any(|p| magni_core::mcp_path_is_under(&norm, p))
+            }
+        }
+    }
+}
+
+pub(crate) fn volume_root_scope(info: &VolumeInfo, query: &Query) -> VolumeRootScope {
+    if query.allowed_roots.is_empty() {
+        return VolumeRootScope::All;
+    }
+    let mp = info.mount_point.as_deref().unwrap_or(&info.last_mount_point);
+    let vol_key = magni_core::normalize_mcp_key(mp);
+    if vol_key.is_empty() {
+        return VolumeRootScope::None;
+    }
+    let mut rel_prefixes = Vec::new();
+    for raw in &query.allowed_roots {
+        let root_key = if raw.contains('\\') || raw.ends_with('/') {
+            magni_core::normalize_mcp_key(Path::new(raw))
+        } else if cfg!(windows) {
+            raw.to_lowercase()
+        } else {
+            raw.clone()
+        };
+        if root_key.is_empty() {
+            continue;
+        }
+        // Entire volume is inside (or equal to) this allowed root.
+        if magni_core::mcp_path_is_under(&vol_key, &root_key) {
+            return VolumeRootScope::All;
+        }
+        // Allowed root is a subfolder inside this volume.
+        if magni_core::mcp_path_is_under(&root_key, &vol_key) {
+            let suffix = root_key[vol_key.len()..].trim_start_matches('/');
+            if suffix.is_empty() {
+                return VolumeRootScope::All;
+            }
+            rel_prefixes.push(suffix.to_string());
+        }
+    }
+    if rel_prefixes.is_empty() {
+        VolumeRootScope::None
+    } else {
+        VolumeRootScope::RelPrefixes(rel_prefixes)
+    }
+}
+
 pub(crate) fn volume_matches_query(info: &VolumeInfo, query: &Query) -> bool {
     let online_ok = match query.online_filter {
         OnlineFilter::All => true,
@@ -944,6 +1015,9 @@ pub(crate) fn volume_matches_query(info: &VolumeInfo, query: &Query) -> bool {
         OnlineFilter::OfflineOnly => !info.online,
     };
     if !online_ok {
+        return false;
+    }
+    if volume_root_scope(info, query) == VolumeRootScope::None {
         return false;
     }
     if query.volume_filters.is_empty() {
@@ -1405,5 +1479,40 @@ mod tests {
         let mid = mgr.read_chunk(&txt, Some(5), 5, None).unwrap();
         assert_eq!(mid.anchor.as_deref(), Some("Page 2"));
         assert!(mgr.read_chunk(&txt, Some(99), 5, None).is_err());
+    }
+
+    #[test]
+    fn allowed_roots_prunes_candidates_before_disk_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let exposed = root.join("public");
+        let hidden = root.join("private");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&exposed).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+
+        std::fs::write(exposed.join("pub.md"), "unique_engine_token in public file\n").unwrap();
+        std::fs::write(hidden.join("priv.md"), "unique_engine_token in private file\n").unwrap();
+
+        let mgr = IndexManager::new(data);
+        let vol = folder_volume(&root);
+        let mut records = Vec::new();
+        walk(&root, &root, &mut records);
+        mgr.upsert_volume_scan(vol.clone(), records.clone(), true).unwrap();
+        mgr.index_volume_content(&vol.id, &root, &records).unwrap();
+
+        let mut q = Query::parse_with_mode("unique_engine_token", QueryMode::Hybrid);
+        q.allowed_roots = vec![magni_core::normalize_mcp_key(&exposed)];
+        let resp = mgr.search(&q);
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(resp.total_candidates, 1, "private file must be excluded before disk verification");
+        assert!(resp.hits[0].full_path.ends_with("pub.md"));
+
+        // Filename mode also enforces allowed_roots.
+        let mut qf = Query::parse_with_mode("md", QueryMode::Filename);
+        qf.allowed_roots = vec![magni_core::normalize_mcp_key(&exposed)];
+        let rf = mgr.search(&qf);
+        assert_eq!(rf.hits.len(), 1);
+        assert!(rf.hits[0].full_path.ends_with("pub.md"));
     }
 }

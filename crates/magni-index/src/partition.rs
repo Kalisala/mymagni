@@ -317,6 +317,10 @@ impl VolumePartition {
         if self.alive_count == 0 {
             return (Vec::new(), 0);
         }
+        let root_scope = crate::manager::volume_root_scope(&self.info, query);
+        if root_scope == crate::manager::VolumeRootScope::None {
+            return (Vec::new(), 0);
+        }
 
         // 1. Build candidate bitmap from extension filter + trigrams (smallest-first intersection).
         let mut bitmap_refs: Vec<&RoaringBitmap> = Vec::new();
@@ -448,6 +452,9 @@ impl VolumePartition {
             }
 
             let orig_path = self.slot_path(slot);
+            if !root_scope.allows_rel(orig_path) {
+                return;
+            }
             let lower_path = self.slot_lower(slot);
             let haystack = if query.case_sensitive {
                 orig_path

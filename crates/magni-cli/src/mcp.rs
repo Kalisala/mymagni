@@ -9,18 +9,21 @@
 //! fails closed when nothing is exposed and strictly filters both inputs and outputs against
 //! the allowlist. All results cite path + line or page/sheet/slide/heading anchor.
 
-use crate::{engine_request, execute_query, parse_mode};
+use crate::{dispatch_standalone, load_standalone_manager, min_proto, parse_mode};
 use anyhow::{Context, Result, bail};
 use magni_core::{
     BacklinksResponse, ChunkReadResult, MagniConfig, McpConfig, Query, QueryMode, RelatedReason,
     RelatedResponse, SearchHit, TagCount, mcp_config_path, mcp_path_is_under as is_under,
     normalize_mcp_key as normalize_key, resolve_clean_mcp_path as resolve_clean,
 };
-use magni_ipc::{IpcRequest, IpcResponse};
+use magni_index::IndexManager;
+use magni_ipc::{IpcRequest, IpcResponse, PROTO_VERSION, send_request};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL: &str = "2025-03-26";
@@ -90,6 +93,10 @@ impl McpScope {
         &self.roots
     }
 
+    pub fn keys(&self) -> &[String] {
+        &self.keys
+    }
+
     pub fn root_strings(&self) -> Vec<String> {
         self.roots
             .iter()
@@ -151,12 +158,236 @@ fn format_citation(
 }
 
 // ------------------------------------------------------------------------------------------------
+// Warm MCP Execution Engine (session-cached daemon IPC + warm standalone IndexManager cache)
+// ------------------------------------------------------------------------------------------------
+
+const DAEMON_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+const FINGERPRINT_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default)]
+struct DaemonSession {
+    /// Cached negotiated `magnid` protocol version for this MCP server session.
+    proto_version: Option<u32>,
+    /// Brief negative-cache window after a failed pipe probe so back-to-back calls don't stall.
+    unavailable_until: Option<Instant>,
+}
+
+type IndexFingerprint = Vec<(String, u64, u128)>;
+
+struct CachedIndex {
+    mgr: Arc<IndexManager>,
+    fingerprint: IndexFingerprint,
+    last_checked: Instant,
+}
+
+/// Lightweight fingerprint of persisted index files so standalone cache reloads only on change.
+fn fingerprint_index(data_dir: &Path) -> IndexFingerprint {
+    let mut out = Vec::new();
+    let mut record = |tag: String, path: &Path| {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            out.push((tag, meta.len(), mtime));
+        }
+    };
+
+    for sub in ["volumes", "content", "links", "semantic"] {
+        let dir = data_dir.join(sub);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    record(format!("{sub}/{name}"), &p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[derive(Clone)]
+struct McpEngine {
+    config: MagniConfig,
+    standalone: bool,
+    daemon: Arc<Mutex<DaemonSession>>,
+    cached: Arc<Mutex<Option<CachedIndex>>>,
+    /// Single-flight guard so background warm-up and the first tool call never double-load.
+    load_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl McpEngine {
+    fn new(config: MagniConfig, standalone: bool) -> Self {
+        Self {
+            config,
+            standalone,
+            daemon: Arc::new(Mutex::new(DaemonSession::default())),
+            cached: Arc::new(Mutex::new(None)),
+            load_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Negotiate with `magnid` once, or pre-load the standalone `IndexManager` in the background
+    /// if no daemon is running, so the first tool call hits warm RAM.
+    fn warm_in_background(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if !this.standalone {
+                if this.negotiate_daemon_proto().await.is_some() {
+                    return;
+                }
+            }
+            let _ = this.get_or_load_standalone().await;
+        });
+    }
+
+    async fn negotiate_daemon_proto(&self) -> Option<u32> {
+        {
+            let st = self.daemon.lock().unwrap();
+            if let Some(v) = st.proto_version {
+                return Some(v);
+            }
+            if st
+                .unavailable_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                return None;
+            }
+        }
+        let hello = IpcRequest::Hello {
+            client: "magni-mcp".into(),
+            proto_version: PROTO_VERSION,
+        };
+        match send_request(&self.config.pipe_name, &hello).await {
+            Ok(IpcResponse::Hello { proto_version, .. }) => {
+                {
+                    let mut st = self.daemon.lock().unwrap();
+                    st.proto_version = Some(proto_version);
+                    st.unavailable_until = None;
+                }
+                // Daemon is alive: release any stale standalone RAM cache.
+                *self.cached.lock().unwrap() = None;
+                Some(proto_version)
+            }
+            _ => {
+                let mut st = self.daemon.lock().unwrap();
+                st.proto_version = None;
+                st.unavailable_until = Some(Instant::now() + DAEMON_RETRY_BACKOFF);
+                None
+            }
+        }
+    }
+
+    async fn get_or_load_standalone(&self) -> Result<Arc<IndexManager>> {
+        // Fast path: cached index is warm and checked recently.
+        {
+            let guard = self.cached.lock().unwrap();
+            if let Some(c) = guard.as_ref() {
+                if c.last_checked.elapsed() < FINGERPRINT_RECHECK_INTERVAL {
+                    return Ok(Arc::clone(&c.mgr));
+                }
+            }
+        }
+
+        // Single-flight: prevent warm_in_background() and the first tool call from double-loading.
+        let _load_guard = self.load_lock.lock().await;
+        {
+            let guard = self.cached.lock().unwrap();
+            if let Some(c) = guard.as_ref() {
+                if c.last_checked.elapsed() < FINGERPRINT_RECHECK_INTERVAL {
+                    return Ok(Arc::clone(&c.mgr));
+                }
+            }
+        }
+
+        let data_dir = self.config.data_dir.clone();
+        let fp = tokio::task::spawn_blocking(move || fingerprint_index(&data_dir))
+            .await
+            .context("fingerprint task failed")?;
+
+        {
+            let mut guard = self.cached.lock().unwrap();
+            if let Some(c) = guard.as_mut() {
+                if c.fingerprint == fp {
+                    c.last_checked = Instant::now();
+                    return Ok(Arc::clone(&c.mgr));
+                }
+            }
+        }
+
+        let cfg = self.config.clone();
+        let mgr = tokio::task::spawn_blocking(move || load_standalone_manager(&cfg))
+            .await
+            .context("standalone index load task failed")??;
+        let mgr = Arc::new(mgr);
+
+        let mut guard = self.cached.lock().unwrap();
+        *guard = Some(CachedIndex {
+            mgr: Arc::clone(&mgr),
+            fingerprint: fp,
+            last_checked: Instant::now(),
+        });
+        Ok(mgr)
+    }
+
+    /// Execute an IPC request via `magnid` (with session-cached `Hello`) or the warm standalone
+    /// `IndexManager` cache. Returns `(response, backend_label)`.
+    async fn request(&self, req: IpcRequest) -> Result<(IpcResponse, &'static str)> {
+        if !self.standalone {
+            let needed = min_proto(&req);
+            if let Some(ver) = self.negotiate_daemon_proto().await {
+                if ver >= needed {
+                    match send_request(&self.config.pipe_name, &req).await {
+                        Ok(resp) => return Ok((resp, "daemon")),
+                        Err(_) => {
+                            // Pipe dropped (e.g. daemon restarted): clear cache and retry once.
+                            {
+                                let mut st = self.daemon.lock().unwrap();
+                                st.proto_version = None;
+                                st.unavailable_until = None;
+                            }
+                            if let Some(v2) = self.negotiate_daemon_proto().await {
+                                if v2 >= needed {
+                                    if let Ok(resp) =
+                                        send_request(&self.config.pipe_name, &req).await
+                                    {
+                                        return Ok((resp, "daemon"));
+                                    }
+                                }
+                            }
+                            let mut st = self.daemon.lock().unwrap();
+                            st.proto_version = None;
+                            st.unavailable_until = Some(Instant::now() + DAEMON_RETRY_BACKOFF);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mgr = self.get_or_load_standalone().await?;
+        let resp = tokio::task::spawn_blocking(move || dispatch_standalone(&mgr, req))
+            .await
+            .context("standalone dispatch task failed")??;
+        Ok((resp, "standalone-cached"))
+    }
+}
+
+fn round_ms(d: Duration) -> f64 {
+    (d.as_secs_f64() * 1000.0 * 100.0).round() / 100.0
+}
+
+// ------------------------------------------------------------------------------------------------
 // MCP Server (JSON-RPC 2.0 over newline-delimited stdio)
 // ------------------------------------------------------------------------------------------------
 
 pub struct McpServer {
     config: MagniConfig,
-    standalone: bool,
+    engine: McpEngine,
     /// When `Some`, uses a fixed scope (used in unit tests). When `None`, reloads
     /// `<data_dir>/mcp.json` on each call merged with `cli_expose` so GUI/CLI toggles take effect
     /// immediately without restarting the MCP server.
@@ -167,18 +398,20 @@ pub struct McpServer {
 impl McpServer {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(config: MagniConfig, standalone: bool, scope: McpScope) -> Self {
+        let engine = McpEngine::new(config.clone(), standalone);
         Self {
             config,
-            standalone,
+            engine,
             static_scope: Some(scope),
             cli_expose: Vec::new(),
         }
     }
 
     pub fn new_live(config: MagniConfig, standalone: bool, cli_expose: Vec<PathBuf>) -> Self {
+        let engine = McpEngine::new(config.clone(), standalone);
         Self {
             config,
-            standalone,
+            engine,
             static_scope: None,
             cli_expose,
         }
@@ -195,6 +428,7 @@ impl McpServer {
 
     /// Run the JSON-RPC 2.0 stdio loop until stdin reaches EOF.
     pub async fn serve_stdio(&self) -> Result<()> {
+        self.engine.warm_in_background();
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
         let mut reader = std::io::BufReader::new(stdin.lock());
@@ -482,10 +716,11 @@ impl McpServer {
             .and_then(Value::as_u64)
             .unwrap_or(10)
             .clamp(1, 50) as usize;
+        let wall_start = Instant::now();
         let context_lines = args
             .get("context_lines")
             .and_then(Value::as_u64)
-            .unwrap_or(2)
+            .unwrap_or(1)
             .clamp(0, 5) as usize;
 
         let sub_scope = match args.get("scope").and_then(Value::as_str) {
@@ -510,13 +745,23 @@ impl McpServer {
                 }
             }
         }
-        // Request extra headroom so post-filtering to exposed collections still fills `limit`.
-        q.limit = (limit * 6).max(150);
+        // Push the MCP allowlist directly into the search engine so unexposed volumes and files
+        // are skipped before touching disk or running content matchers.
+        q.allowed_roots = match &sub_scope_key {
+            Some(sk) => vec![sk.clone()],
+            None => scope.keys().to_vec(),
+        };
+        q.limit = limit;
         q.before_context = context_lines;
         q.after_context = context_lines;
-        q.max_matches_per_file = 5;
+        q.max_matches_per_file = 3;
 
-        let resp = execute_query(&self.config, self.standalone, &q).await?;
+        let (raw_resp, backend) = self.engine.request(IpcRequest::Search(q)).await?;
+        let resp = match raw_resp {
+            IpcResponse::Search(r) => r,
+            IpcResponse::Error { message } => bail!(message),
+            other => bail!("unexpected response: {other:?}"),
+        };
         let mut hits_json = Vec::new();
         for hit in resp.hits {
             let p = Path::new(&hit.full_path);
@@ -537,14 +782,17 @@ impl McpServer {
         Ok(json!({
             "query": raw_query,
             "mode": mode_str,
+            "backend": backend,
             "exposed_roots": scope.root_strings(),
             "count": hits_json.len(),
             "elapsed_ms": (resp.elapsed_us as f64 / 1000.0 * 100.0).round() / 100.0,
+            "wall_ms": round_ms(wall_start.elapsed()),
             "hits": hits_json
         }))
     }
 
     async fn tool_read_chunk(&self, args: &Value) -> Result<Value> {
+        let wall_start = Instant::now();
         let scope = self.current_scope();
         let raw_path = args
             .get("path")
@@ -569,26 +817,30 @@ impl McpServer {
             .filter(|s| !s.is_empty())
             .map(String::from);
 
-        let resp = engine_request(
-            &self.config,
-            self.standalone,
-            IpcRequest::ReadChunk {
+        let (resp, backend) = self
+            .engine
+            .request(IpcRequest::ReadChunk {
                 path,
                 start_line,
                 max_lines,
                 anchor,
-            },
-        )
-        .await?;
+            })
+            .await?;
         let chunk = match resp {
             IpcResponse::Chunk(c) => c,
             IpcResponse::Error { message } => bail!(message),
             other => bail!("unexpected response: {other:?}"),
         };
-        Ok(format_chunk(&chunk))
+        let mut out = format_chunk(&chunk);
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("backend".into(), json!(backend));
+            obj.insert("wall_ms".into(), json!(round_ms(wall_start.elapsed())));
+        }
+        Ok(out)
     }
 
     async fn tool_backlinks(&self, args: &Value) -> Result<Value> {
+        let wall_start = Instant::now();
         let scope = self.current_scope();
         let raw_path = args
             .get("path")
@@ -597,12 +849,7 @@ impl McpServer {
             .filter(|s| !s.is_empty())
             .context("`path` is required")?;
         let path = scope.ensure_exposed(Path::new(raw_path))?;
-        let resp = engine_request(
-            &self.config,
-            self.standalone,
-            IpcRequest::Backlinks { path },
-        )
-        .await?;
+        let (resp, backend) = self.engine.request(IpcRequest::Backlinks { path }).await?;
         let bl: BacklinksResponse = match resp {
             IpcResponse::Backlinks(b) => b,
             IpcResponse::Error { message } => bail!(message),
@@ -631,12 +878,15 @@ impl McpServer {
             .collect();
         Ok(json!({
             "path": bl.full_path,
+            "backend": backend,
+            "wall_ms": round_ms(wall_start.elapsed()),
             "count": items.len(),
             "backlinks": items
         }))
     }
 
     async fn tool_related(&self, args: &Value) -> Result<Value> {
+        let wall_start = Instant::now();
         let scope = self.current_scope();
         scope.ensure_any_exposed()?;
         let path = match args.get("path").and_then(Value::as_str) {
@@ -658,16 +908,14 @@ impl McpServer {
             .unwrap_or(10)
             .clamp(1, 50) as usize;
 
-        let resp = engine_request(
-            &self.config,
-            self.standalone,
-            IpcRequest::Related {
+        let (resp, backend) = self
+            .engine
+            .request(IpcRequest::Related {
                 path,
                 text,
                 limit: (limit * 3).clamp(10, 100),
-            },
-        )
-        .await?;
+            })
+            .await?;
         let rel: RelatedResponse = match resp {
             IpcResponse::Related(r) => r,
             IpcResponse::Error { message } => bail!(message),
@@ -703,12 +951,15 @@ impl McpServer {
             .collect();
         Ok(json!({
             "semantic_available": rel.semantic_available,
+            "backend": backend,
+            "wall_ms": round_ms(wall_start.elapsed()),
             "count": items.len(),
             "items": items
         }))
     }
 
     async fn tool_tags(&self, args: &Value) -> Result<Value> {
+        let wall_start = Instant::now();
         let scope = self.current_scope();
         scope.ensure_any_exposed()?;
         let scopes: Vec<PathBuf> = match args.get("scope").and_then(Value::as_str) {
@@ -724,16 +975,16 @@ impl McpServer {
         {
             let mut seen = BTreeSet::new();
             let mut files = Vec::new();
+            let mut backend = "standalone-cached";
             for sc in &scopes {
-                let resp = engine_request(
-                    &self.config,
-                    self.standalone,
-                    IpcRequest::ByTag {
+                let (resp, used) = self
+                    .engine
+                    .request(IpcRequest::ByTag {
                         tag: tag.to_string(),
                         scope: Some(sc.clone()),
-                    },
-                )
-                .await?;
+                    })
+                    .await?;
+                backend = used;
                 match resp {
                     IpcResponse::Notes(notes) => {
                         for n in notes {
@@ -755,6 +1006,8 @@ impl McpServer {
             }
             return Ok(json!({
                 "tag": tag,
+                "backend": backend,
+                "wall_ms": round_ms(wall_start.elapsed()),
                 "count": files.len(),
                 "files": files
             }));
@@ -762,15 +1015,15 @@ impl McpServer {
 
         // Tag counts across exposed scopes (roots are already pruned of nested overlaps).
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut backend = "standalone-cached";
         for sc in &scopes {
-            let resp = engine_request(
-                &self.config,
-                self.standalone,
-                IpcRequest::Tags {
+            let (resp, used) = self
+                .engine
+                .request(IpcRequest::Tags {
                     scope: Some(sc.clone()),
-                },
-            )
-            .await?;
+                })
+                .await?;
+            backend = used;
             match resp {
                 IpcResponse::Tags(tags) => {
                     for TagCount { tag, count } in tags {
@@ -788,6 +1041,8 @@ impl McpServer {
             .map(|(tag, count)| json!({ "tag": tag, "count": count }))
             .collect();
         Ok(json!({
+            "backend": backend,
+            "wall_ms": round_ms(wall_start.elapsed()),
             "exposed_roots": scopes.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
             "count": list.len(),
             "tags": list
@@ -1134,7 +1389,8 @@ mod tests {
         assert_eq!(v["result"]["isError"], true);
         assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("no collections are exposed"));
 
-        // 8. Live server reloads `<data_dir>/mcp.json` on every call without restarting.
+        // 8. Live server reloads `<data_dir>/mcp.json` on every call without restarting, reports
+        // backend/wall_ms metadata, and sees live text edits immediately through cached IndexManager.
         let live = McpServer::new_live(cfg.clone(), true, vec![]);
         let raw = live.handle_line(&req).await.unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
@@ -1146,6 +1402,31 @@ mod tests {
         let raw = live.handle_line(&req).await.unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["result"]["isError"], false);
+        let search_body: Value =
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(search_body["backend"], "standalone-cached");
+        assert!(search_body["wall_ms"].as_f64().is_some());
+
+        // Edit alpha.md on disk after IndexManager is already warm in cache: read_chunk sees it immediately.
+        std::fs::write(
+            &alpha,
+            "---\ntags: [shared, public_only]\n---\n# Alpha Guide\n\n## Architecture\nMyMagni live edited line!\nSee [[beta]] for details.\n",
+        )
+        .unwrap();
+        let read_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "read_chunk", "arguments": { "path": alpha, "anchor": "Architecture", "max_lines": 5 } }
+        })
+        .to_string();
+        let raw = live.handle_line(&read_req).await.unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["result"]["isError"], false);
+        let chunk_body: Value =
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(chunk_body["backend"], "standalone-cached");
+        assert!(chunk_body["text"].as_str().unwrap().contains("MyMagni live edited line!"));
 
         mcfg.unexpose(&exposed);
         save_config(&mcfg, &data_dir).unwrap();

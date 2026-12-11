@@ -174,6 +174,10 @@ pub struct Query {
     pub category: FileCategory,
     /// Path substring filters (`in:projects`).
     pub path_filters: Vec<String>,
+    /// Optional authoritative path-prefix allowlist (normalized keys via `normalize_mcp_key`).
+    /// Empty means unrestricted. Used by MCP to push exposed-root filtering into the engine.
+    #[serde(default)]
+    pub allowed_roots: Vec<String>,
     /// Volume label/id substring filters (`vol:backup`).
     pub volume_filters: Vec<String>,
     pub size_constraints: Vec<SizeConstraint>,
@@ -202,6 +206,7 @@ impl Default for Query {
             extensions: Vec::new(),
             category: FileCategory::All,
             path_filters: Vec::new(),
+            allowed_roots: Vec::new(),
             volume_filters: Vec::new(),
             size_constraints: Vec::new(),
             modified_after_ms: None,
