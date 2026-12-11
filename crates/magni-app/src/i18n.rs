@@ -801,6 +801,14 @@ pub struct Strings {
     pub map_refining_ai: &'static str,
     pub map_ai_refined_badge: &'static str,
     pub map_topic_hub_badge: &'static str,
+    pub map_badge_doc: &'static str,
+    pub map_badge_code: &'static str,
+    pub map_scope_all: &'static str,
+    pub map_scope_prefix: &'static str,
+    pub map_scope_all_option: &'static str,
+    pub map_scope_pick_subfolder: &'static str,
+    pub map_scope_picker_prompt: &'static str,
+    pub map_scope_clear: &'static str,
     pub map_toast_refined: &'static str,
 }
 
@@ -980,6 +988,14 @@ pub const EN: Strings = Strings {
     map_refining_ai: "Refining...",
     map_ai_refined_badge: "AI",
     map_topic_hub_badge: "Topic Hub",
+    map_badge_doc: "Document",
+    map_badge_code: "Code",
+    map_scope_all: "Scope: All",
+    map_scope_prefix: "Scope: ",
+    map_scope_all_option: "All indexed folders",
+    map_scope_pick_subfolder: "Choose subfolder...",
+    map_scope_picker_prompt: "Select an indexed folder or subfolder for the Knowledge Map",
+    map_scope_clear: "Show all folders",
     map_toast_refined: "Refined document labels with AI",
 };
 
@@ -1159,6 +1175,14 @@ pub const ZH_TW: Strings = Strings {
     map_refining_ai: "優化中...",
     map_ai_refined_badge: "AI",
     map_topic_hub_badge: "主題樞紐",
+    map_badge_doc: "文件",
+    map_badge_code: "程式碼",
+    map_scope_all: "範圍：全部",
+    map_scope_prefix: "範圍：",
+    map_scope_all_option: "全部已索引資料夾",
+    map_scope_pick_subfolder: "選擇子資料夾...",
+    map_scope_picker_prompt: "選擇要顯示在知識圖譜中的已索引資料夾或子資料夾",
+    map_scope_clear: "顯示全部資料夾",
     map_toast_refined: "已使用 AI 更新文件標籤",
 };
 

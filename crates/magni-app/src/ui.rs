@@ -62,6 +62,7 @@ enum ActiveDropdown {
     Context,
     Folders,
     Language,
+    MapScope,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +277,7 @@ pub struct MagniAppView {
     // K7 Knowledge Map view
     main_view: MainView,
     map_state: KnowledgeMapState,
+    map_scope: Option<PathBuf>,
     map_loading: bool,
     map_loaded: bool,
     last_map_gen: u64,
@@ -384,6 +386,7 @@ impl MagniAppView {
                 MainView::Search
             },
             map_state: KnowledgeMapState::default(),
+            map_scope: None,
             map_loading: false,
             map_loaded: false,
             last_map_gen: 0,
@@ -562,7 +565,7 @@ impl MagniAppView {
 
     fn map_options(&self, rebuild_labels: bool) -> KnowledgeMapOptions {
         KnowledgeMapOptions {
-            scope: None,
+            scope: self.map_scope.clone(),
             include_links: self.map_state.show_links,
             include_topics: self.map_state.show_topics,
             include_similar: self.map_state.show_similar,
@@ -571,6 +574,36 @@ impl MagniAppView {
             max_nodes: 800,
             rebuild_labels,
         }
+    }
+
+    fn set_map_scope(&mut self, scope: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.open_dropdown = None;
+        if self.map_scope != scope {
+            self.map_scope = scope;
+            self.map_state.selected = None;
+            self.request_knowledge_map(false);
+        }
+        cx.notify();
+    }
+
+    fn prompt_map_scope_folder(&mut self, cx: &mut Context<Self>) {
+        self.open_dropdown = None;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(self.locale.t().map_scope_picker_prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |view, cx| {
+                        view.set_map_scope(Some(path), cx);
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn request_knowledge_map(&mut self, rebuild_labels: bool) {
@@ -1224,6 +1257,9 @@ impl MagniAppView {
                         self.map_state.load_graph(graph);
                     }
                     Err(err) => {
+                        if self.map_scope.is_some() {
+                            self.map_scope = None;
+                        }
                         self.toast_msg = Some(err);
                     }
                 }
@@ -4098,6 +4134,164 @@ impl MagniAppView {
                 .child(label)
         };
 
+        let scope_label = match &self.map_scope {
+            None => s.map_scope_all.to_string(),
+            Some(path) => format!("{}{}", s.map_scope_prefix, short_scope_name(path)),
+        };
+        let scope_menu = (self.open_dropdown == Some(ActiveDropdown::MapScope)).then(|| {
+            let mut items: Vec<AnyElement> = Vec::new();
+            items.push(self.render_menu_option(
+                "map-scope-all",
+                s.map_scope_all_option,
+                self.map_scope.is_none(),
+                |this, _, _, cx| this.set_map_scope(None, cx),
+                cx,
+            ));
+
+            let mut scope_matched_volume = self.map_scope.is_none();
+            for (idx, vol) in self.volumes.iter().enumerate() {
+                let vol_path = vol
+                    .mount_point
+                    .clone()
+                    .unwrap_or_else(|| vol.last_mount_point.clone());
+                let is_sel = self.map_scope.as_ref().is_some_and(|sp| {
+                    normalize_path_key(&sp.to_string_lossy())
+                        == normalize_path_key(&vol_path.to_string_lossy())
+                });
+                if is_sel {
+                    scope_matched_volume = true;
+                }
+                let display = short_scope_name(&vol_path);
+                let sub = vol_path.to_string_lossy().to_string();
+                let pick_path = vol_path.clone();
+                items.push(
+                    div()
+                        .id(("map-scope-vol", idx))
+                        .px_2p5()
+                        .py_1p5()
+                        .mx_1()
+                        .rounded_sm()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .bg(if is_sel {
+                            rgb(p.bg_accent_blue_tint)
+                        } else {
+                            rgb(p.bg_dropdown)
+                        })
+                        .hover(move |st| st.bg(rgb(p.bg_dropdown_hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_map_scope(Some(pick_path.clone()), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if is_sel {
+                                            rgb(p.text_primary)
+                                        } else {
+                                            rgb(p.text_secondary)
+                                        })
+                                        .truncate()
+                                        .child(display),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(p.text_muted))
+                                        .truncate()
+                                        .child(sub),
+                                ),
+                        )
+                        .when(is_sel, |el| {
+                            el.child(
+                                svg()
+                                    .path("icons/check.svg")
+                                    .size(px(12.0))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(p.accent_blue)),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+
+            // If a nested subfolder is currently selected, show it clearly as checked.
+            if !scope_matched_volume {
+                if let Some(custom) = self.map_scope.clone() {
+                    let display = short_scope_name(&custom);
+                    let sub = custom.to_string_lossy().to_string();
+                    items.push(
+                        div()
+                            .id("map-scope-custom")
+                            .px_2p5()
+                            .py_1p5()
+                            .mx_1()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .bg(rgb(p.bg_accent_blue_tint))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(p.text_primary))
+                                            .truncate()
+                                            .child(display),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(p.text_muted))
+                                            .truncate()
+                                            .child(sub),
+                                    ),
+                            )
+                            .child(
+                                svg()
+                                    .path("icons/check.svg")
+                                    .size(px(12.0))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(p.accent_blue)),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+
+            items.push(
+                div()
+                    .my_1()
+                    .mx_2()
+                    .h(px(1.0))
+                    .bg(rgb(p.border_subtle))
+                    .into_any_element(),
+            );
+            items.push(self.render_menu_option(
+                "map-scope-pick",
+                s.map_scope_pick_subfolder,
+                false,
+                |this, _, _, cx| this.prompt_map_scope_folder(cx),
+                cx,
+            ));
+
+            self.render_dropdown_menu("menu-map-scope", 280.0, items)
+        });
+
         let toolbar = div()
             .px_4()
             .py_1p5()
@@ -4113,6 +4307,24 @@ impl MagniAppView {
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .child(
+                        self.render_dropdown_trigger(
+                            "dd-map-scope",
+                            ActiveDropdown::MapScope,
+                            scope_label,
+                            self.map_scope.is_some(),
+                            p.accent_emerald,
+                            cx,
+                        )
+                        .children(scope_menu),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(14.0))
+                            .mx_0p5()
+                            .bg(rgb(p.border_subtle)),
+                    )
                     .child(toggle_pill(
                         "map-tog-topics",
                         s.map_toggle_topics,
@@ -4286,18 +4498,41 @@ impl MagniAppView {
                 .child(s.map_empty)
                 .child(
                     div()
-                        .id("map-empty-add-folder")
-                        .px_3()
-                        .py_1p5()
-                        .rounded_md()
-                        .bg(rgb(p.accent_blue))
-                        .text_xs()
-                        .text_color(rgb(p.text_on_accent))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.prompt_index_folder(cx);
-                        }))
-                        .child(s.choose_folder_cta),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(self.map_scope.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .id("map-empty-clear-scope")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(rgb(p.accent_emerald))
+                                    .text_xs()
+                                    .text_color(rgb(p.text_on_accent))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_map_scope(None, cx);
+                                    }))
+                                    .child(s.map_scope_clear),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("map-empty-add-folder")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgb(p.accent_blue))
+                                .text_xs()
+                                .text_color(rgb(p.text_on_accent))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prompt_index_folder(cx);
+                                }))
+                                .child(s.choose_folder_cta),
+                        ),
                 )
                 .into_any_element()
         } else {
@@ -4440,7 +4675,6 @@ impl MagniAppView {
                     .into_any_element()
             }
             Some((sel_idx, node)) => {
-                let is_topic = node.kind == GraphNodeKind::Topic;
                 let full_path = node.full_path.clone();
                 let is_refining = full_path
                     .as_deref()
@@ -4504,6 +4738,8 @@ impl MagniAppView {
                             GraphEdgeKind::Tag => (p.bg_accent_emerald_tint, p.accent_emerald),
                             GraphEdgeKind::Similar => (p.bg_accent_amber_tint, p.accent_amber),
                         };
+                        let nb_title = display_node_title(nb);
+                        let nb_parent = node_parent_dir(nb);
                         Some(
                             div()
                                 .id(("map-nb", nb_idx))
@@ -4526,10 +4762,24 @@ impl MagniAppView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
-                                        .text_color(rgb(p.text_primary))
-                                        .truncate()
-                                        .child(nb.label.clone()),
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(p.text_primary))
+                                                .truncate()
+                                                .child(nb_title),
+                                        )
+                                        .when_some(nb_parent, |el, parent| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(p.text_muted))
+                                                    .truncate()
+                                                    .child(parent),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -4546,6 +4796,25 @@ impl MagniAppView {
                         )
                     })
                     .collect();
+
+                let display_title = display_node_title(node);
+                let (kind_badge, kind_bg, kind_fg) = match node.kind {
+                    GraphNodeKind::Topic => (
+                        s.map_topic_hub_badge,
+                        p.bg_accent_amber_tint,
+                        p.accent_amber,
+                    ),
+                    GraphNodeKind::Document => (
+                        s.map_badge_doc,
+                        p.bg_accent_blue_tint,
+                        p.accent_blue,
+                    ),
+                    GraphNodeKind::Code => (
+                        s.map_badge_code,
+                        p.bg_accent_emerald_tint,
+                        p.accent_emerald,
+                    ),
+                };
 
                 let mut col = div().p_3().flex().flex_col().gap_3();
                 // Title & kind badge
@@ -4567,21 +4836,19 @@ impl MagniAppView {
                                         .text_sm()
                                         .text_color(rgb(p.text_primary))
                                         .truncate()
-                                        .child(node.label.clone()),
+                                        .child(display_title),
                                 )
-                                .when(is_topic, |el| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(rgb(p.bg_accent_amber_tint))
-                                            .text_xs()
-                                            .text_color(rgb(p.accent_amber))
-                                            .child(s.map_topic_hub_badge),
-                                    )
-                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(kind_bg))
+                                        .text_xs()
+                                        .text_color(rgb(kind_fg))
+                                        .child(kind_badge),
+                                )
                                 .when(node.ai_refined, |el| {
                                     el.child(
                                         div()
@@ -4599,10 +4866,12 @@ impl MagniAppView {
                         .when_some(node.full_path.clone(), |el, fp| {
                             el.child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_xs()
+                                    .line_height(px(16.0))
                                     .text_color(rgb(p.text_muted))
-                                    .truncate()
-                                    .child(fp),
+                                    .child(wrappable_path(&fp)),
                             )
                         })
                         .when_some(node.summary.clone(), |el, sum| {
@@ -6198,6 +6467,54 @@ fn normalize_path_key(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
+fn display_node_title(node: &magni_core::GraphNode) -> String {
+    if node.kind == GraphNodeKind::Topic {
+        return node.label.clone();
+    }
+    if let Some(fp) = &node.full_path {
+        if let Some(name) = std::path::Path::new(fp).file_name().and_then(|n| n.to_str()) {
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    node.label.clone()
+}
+
+fn node_parent_dir(node: &magni_core::GraphNode) -> Option<String> {
+    if node.kind == GraphNodeKind::Topic {
+        return None;
+    }
+    let rel = node.rel_path.as_deref()?;
+    let (parent, _) = rel.rsplit_once('/')?;
+    if parent.is_empty() {
+        None
+    } else {
+        Some(parent.to_string())
+    }
+}
+
+fn short_scope_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+/// Insert zero-width spaces after path separators so GPUI wraps long Windows paths cleanly at
+/// folder boundaries instead of clipping them mid-folder.
+fn wrappable_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 16);
+    for ch in path.chars() {
+        out.push(ch);
+        if ch == '\\' || ch == '/' {
+            out.push('\u{200B}');
+        }
+    }
+    out
+}
+
 fn format_date_short(mtime_ms: i64) -> String {
     if mtime_ms <= 0 {
         return String::new();
@@ -6233,5 +6550,39 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod map_ui_tests {
+    use super::*;
+    use magni_core::GraphNode;
+    use std::path::Path;
+
+    #[test]
+    fn node_display_shows_filename_ext_parent_and_wrappable_path() {
+        let doc = GraphNode {
+            id: 0,
+            kind: GraphNodeKind::Document,
+            label: "errors".into(),
+            full_path: Some(r"C:\Users\Michael\Documents\Codex\worktrees\docs\errors.md".into()),
+            rel_path: Some("Codex/worktrees/docs/errors.md".into()),
+            volume_id: None,
+            cluster: 0,
+            degree: 2,
+            auto_labels: vec![],
+            manual_tags: vec![],
+            summary: None,
+            ai_refined: false,
+        };
+        assert_eq!(display_node_title(&doc), "errors.md");
+        assert_eq!(
+            node_parent_dir(&doc).as_deref(),
+            Some("Codex/worktrees/docs")
+        );
+        let wrapped = wrappable_path(doc.full_path.as_deref().unwrap());
+        assert!(wrapped.contains("\\\u{200B}errors.md"));
+        assert_eq!(short_scope_name(Path::new(r"C:\Users\Michael\Documents\Notes")), "Notes");
+        assert_eq!(short_scope_name(Path::new(r"D:\")), r"D:\");
     }
 }
