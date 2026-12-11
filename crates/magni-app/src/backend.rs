@@ -1,6 +1,6 @@
 use magni_core::{
-    FileAnnotations, FilesystemKind, IgnoreRules, MagniConfig, Query, SearchResponse,
-    SemanticStatus, VolumeId, VolumeInfo,
+    FileAnnotations, FilesystemKind, IgnoreRules, KnowledgeMapOptions, KnowledgeMapResponse,
+    MagniConfig, Query, SearchResponse, SemanticStatus, VolumeId, VolumeInfo,
 };
 use magni_fs::ntfs::{
     DEFAULT_USN_PIPE, NTFS_ROOT_FRN_INDEX, UsnCursor, UsnCursorStore, UsnDeltaStatus,
@@ -143,6 +143,14 @@ pub enum BackendEvent {
     AskResult {
         gen_id: u64,
         result: Result<magni_ask::AskResult, String>,
+    },
+    KnowledgeMapLoaded {
+        gen_id: u64,
+        result: Result<KnowledgeMapResponse, String>,
+    },
+    LabelsRefined {
+        full_path: String,
+        result: Result<(Vec<String>, Option<String>), String>,
     },
 }
 
@@ -324,6 +332,7 @@ pub struct SearchBackend {
     latest_search_gen: Arc<AtomicU64>,
     latest_preview_gen: Arc<AtomicU64>,
     latest_ask_gen: Arc<AtomicU64>,
+    latest_map_gen: Arc<AtomicU64>,
 }
 
 impl SearchBackend {
@@ -335,6 +344,7 @@ impl SearchBackend {
         let latest_search_gen = Arc::new(AtomicU64::new(0));
         let latest_preview_gen = Arc::new(AtomicU64::new(0));
         let latest_ask_gen = Arc::new(AtomicU64::new(0));
+        let latest_map_gen = Arc::new(AtomicU64::new(0));
         let shared_standalone: SharedStandalone = Arc::new(Mutex::new(None));
         let config_for_self = config.clone();
         let evt_for_self = evt_tx.clone();
@@ -549,6 +559,7 @@ impl SearchBackend {
                 latest_search_gen,
                 latest_preview_gen,
                 latest_ask_gen,
+                latest_map_gen,
             },
             evt_rx,
         )
@@ -631,6 +642,48 @@ impl SearchBackend {
                 }
             });
         gen_id
+    }
+
+    /// K7: build the auto-labeled Knowledge Map off the UI thread.
+    pub fn load_knowledge_map(&self, opts: KnowledgeMapOptions) -> u64 {
+        let gen_id = self.latest_map_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let cfg = self.config.clone();
+        let shared = Arc::clone(&self.shared_standalone);
+        let evt = self.evt_tx.clone();
+        let latest = Arc::clone(&self.latest_map_gen);
+        let _ = std::thread::Builder::new()
+            .name("magni-ui-map".into())
+            .spawn(move || {
+                let res = run_knowledge_map(&cfg, &shared, &evt, opts);
+                if gen_id >= latest.load(Ordering::Acquire) {
+                    let _ = evt.send(BackendEvent::KnowledgeMapLoaded {
+                        gen_id,
+                        result: res.map_err(|e| format!("{e:#}")),
+                    });
+                }
+            });
+        gen_id
+    }
+
+    /// K7: refine a document's auto-labels & summary with the configured K6 LLM and persist them.
+    pub fn refine_labels_ai(
+        &self,
+        full_path: String,
+        title: String,
+        ask_cfg: magni_ask::AskConfig,
+    ) {
+        let cfg = self.config.clone();
+        let shared = Arc::clone(&self.shared_standalone);
+        let evt = self.evt_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("magni-ui-refine-labels".into())
+            .spawn(move || {
+                let res = run_refine_labels(&cfg, &shared, &evt, &full_path, &title, ask_cfg);
+                let _ = evt.send(BackendEvent::LabelsRefined {
+                    full_path,
+                    result: res.map_err(|e| format!("{e:#}")),
+                });
+            });
     }
 }
 
@@ -865,6 +918,100 @@ fn run_ask(
 
     let client = magni_ask::HttpLlmClient::new(ask_cfg);
     magni_ask::ask_with_client(question, sources, &client)
+}
+
+fn run_knowledge_map(
+    config: &MagniConfig,
+    shared: &SharedStandalone,
+    evt_tx: &Sender<BackendEvent>,
+    opts: KnowledgeMapOptions,
+) -> anyhow::Result<KnowledgeMapResponse> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let hello = IpcRequest::Hello {
+        client: "mymagni-app".into(),
+        proto_version: magni_ipc::PROTO_VERSION,
+    };
+    if let Ok(IpcResponse::Hello { proto_version, .. }) =
+        rt.block_on(send_request(&config.pipe_name, &hello))
+    {
+        if proto_version >= 6 {
+            match rt.block_on(send_request(
+                &config.pipe_name,
+                &IpcRequest::KnowledgeMap(opts.clone()),
+            )) {
+                Ok(IpcResponse::KnowledgeMap(m)) => return Ok(m),
+                Ok(IpcResponse::Error { message }) => anyhow::bail!(message),
+                _ => {}
+            }
+        }
+    }
+    let st = get_or_init_standalone(shared, config, evt_tx);
+    st.mgr.knowledge_map(&opts)
+}
+
+fn run_refine_labels(
+    config: &MagniConfig,
+    shared: &SharedStandalone,
+    evt_tx: &Sender<BackendEvent>,
+    full_path: &str,
+    title: &str,
+    ask_cfg: magni_ask::AskConfig,
+) -> anyhow::Result<(Vec<String>, Option<String>)> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let path = PathBuf::from(full_path);
+    let hello = IpcRequest::Hello {
+        client: "mymagni-app".into(),
+        proto_version: magni_ipc::PROTO_VERSION,
+    };
+    let proto_v = match rt.block_on(send_request(&config.pipe_name, &hello)) {
+        Ok(IpcResponse::Hello { proto_version, .. }) => proto_version,
+        _ => 0,
+    };
+    // Read the first ~100 lines of document text (works for PDF/Office too via ReadChunk).
+    let excerpt = if proto_v >= 5 {
+        match rt.block_on(send_request(
+            &config.pipe_name,
+            &IpcRequest::ReadChunk {
+                path: path.clone(),
+                start_line: Some(1),
+                max_lines: 100,
+                anchor: None,
+            },
+        )) {
+            Ok(IpcResponse::Chunk(c)) => c.text,
+            _ => {
+                let st = get_or_init_standalone(shared, config, evt_tx);
+                st.mgr.read_chunk(&path, Some(1), 100, None)?.text
+            }
+        }
+    } else {
+        let st = get_or_init_standalone(shared, config, evt_tx);
+        st.mgr.read_chunk(&path, Some(1), 100, None)?.text
+    };
+
+    let client = magni_ask::HttpLlmClient::new(ask_cfg);
+    let (labels, summary) = magni_ask::generate_labels(title, &excerpt, &client)?;
+
+    if proto_v >= 6 {
+        let _ = rt.block_on(send_request(
+            &config.pipe_name,
+            &IpcRequest::SetAutoLabels {
+                path: path.clone(),
+                labels: labels.clone(),
+                summary: summary.clone(),
+                ai_refined: true,
+            },
+        ));
+    } else {
+        let st = get_or_init_standalone(shared, config, evt_tx);
+        st.mgr
+            .set_auto_labels(&path, labels.clone(), summary.clone(), true)?;
+    }
+    Ok((labels, summary))
 }
 
 fn drive_letter_of_path(path: &Path) -> Option<char> {

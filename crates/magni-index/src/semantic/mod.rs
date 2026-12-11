@@ -612,7 +612,7 @@ impl IndexManager {
 
     /// Full text of a document: extracted-text cache for rich documents (works offline), else
     /// the file itself.
-    fn document_text(&self, info: &VolumeInfo, rec: &FileRecord) -> Option<String> {
+    pub(crate) fn document_text(&self, info: &VolumeInfo, rec: &FileRecord) -> Option<String> {
         if magni_extract::is_rich_doc_path(Path::new(&rec.rel_path)) {
             if let Some(t) = self
                 .content_indices
@@ -653,6 +653,18 @@ impl IndexManager {
                 ((i + 1) as u32, cut.to_string())
             })
             .collect()
+    }
+
+    /// Stored document-level L2-normalized semantic vector (if K4 indexed this file).
+    pub(crate) fn semantic_file_vector(&self, vid: &VolumeId, rel: &str) -> Option<Vec<f32>> {
+        if !self.sem().active.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut st = self.sem().state.lock();
+        if !st.roots.iter().any(|r| &r.volume_id == vid) {
+            return None;
+        }
+        self.vectors_mut(&mut st, vid).file_vector(rel)
     }
 
     fn has_vectors(&self) -> bool {

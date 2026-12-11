@@ -767,6 +767,27 @@ async fn handle_request(state: Arc<DaemonState>, req: IpcRequest) -> IpcResponse
             })
             .await
         }
+        IpcRequest::KnowledgeMap(opts) => {
+            blocking(state, move |s| {
+                s.index.knowledge_map(&opts).map(IpcResponse::KnowledgeMap)
+            })
+            .await
+        }
+        IpcRequest::SetAutoLabels {
+            path,
+            labels,
+            summary,
+            ai_refined,
+        } => {
+            blocking(state, move |s| {
+                s.index
+                    .set_auto_labels(&path, labels, summary, ai_refined)?;
+                Ok(IpcResponse::Ack {
+                    message: "auto-labels updated".into(),
+                })
+            })
+            .await
+        }
         IpcRequest::Shutdown => {
             state.shutdown_flag.store(true, Ordering::SeqCst);
             state.shutdown_notify.notify_waiters();

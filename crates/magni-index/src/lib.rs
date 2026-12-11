@@ -1,5 +1,6 @@
 pub mod annotations;
 pub mod content;
+pub mod graph;
 pub mod links;
 pub mod manager;
 pub mod partition;

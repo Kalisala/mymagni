@@ -1,5 +1,6 @@
 pub mod config;
 pub mod file;
+pub mod graph;
 /// K1 knowledge-graph types live in `magni-proto` so client apps (MyMD) can share them.
 pub use magni_proto::annotations;
 pub use magni_proto::links;
@@ -20,6 +21,10 @@ pub use links::{
     NoteLink, OutLink, OutlinksResponse, TagCount,
 };
 pub use file::{ChunkReadResult, ContextHunk, ContextLine, FileRecord, SearchHit, SearchResponse};
+pub use graph::{
+    GraphEdge, GraphEdgeKind, GraphNode, GraphNodeKind, KnowledgeMapOptions, KnowledgeMapResponse,
+    KnowledgeMapStats,
+};
 pub use query::{
     FileCategory, OnlineFilter, Query, QueryMode, SizeConstraint, SortOrder, TypeFilter,
 };

@@ -207,6 +207,21 @@ MyMagni grows from machine-wide search into a **local knowledge engine**: it ind
 - **MyMagni app:** **Ask** button in the top bar opening the **Ask with Citations** modal (`en` + `zh-TW`), with IME-aware question input, one-click provider presets (`Ollama`, `LM Studio`, `OpenAI`, `Anthropic`), answer copy button, and clickable source cards that jump straight to the cited line (in MyMD for Markdown or OS default for PDF/Office).
 - **Verified:** unit tests (including real loopback OpenAI-compatible and Anthropic HTTP servers), live end-to-end `magni ask` against `magnid` v5 + `multilingual-e5-small` + local mock OpenAI server, and visual GUI check of the Ask modal.
 
+## K7 — Auto-Labeling & Interactive Knowledge Map · L — ✅ implemented (branch `k7-knowledge-map`)
+
+- **Automatic local tagging & labeling (`crates/magni-index/src/graph/mod.rs`):**
+  - Fast multilingual (English + CJK) TF-IDF keyphrase extractor with title/heading boosting and stopword filtering automatically extracts top topic labels and a 1-line summary for every indexed document (Markdown, PDF, Office, TXT, code) — works offline on Day 1 with zero manual `#tags`, zero `[[wikilinks]]`, and zero model download required.
+  - Cached in `<data>/auto_labels.json` keyed by `(volume_id, rel_path, size, mtime_ms)` so unchanged files stay instant and user files are never modified.
+  - Optional **Refine with AI** action (`magni_ask::generate_labels`) uses the configured K6 local/BYO LLM to replace a document's auto-labels and 1-line summary and persists the refined labels.
+- **Automatic multi-layer connections + community clustering:**
+  - Combines three toggleable layers: explicit `[[wikilinks]]` / `[md](links)` (K1), shared Topic/Tag hub nodes (`GraphNodeKind::Topic`, merging auto-labels + frontmatter + K3 user tags into hub-and-spoke constellations), and content-to-content similarity (`GraphEdgeKind::Similar`, using K4 semantic vectors when available or instant TF-IDF cosine similarity otherwise).
+  - Weighted Label Propagation community detection assigns cohesive colors to related constellations; unconnected orphans orbit smoothly on an outer halo ring.
+- **Protocol v6 (`magni-ipc` / `magnid`):** adds `KnowledgeMap(KnowledgeMapOptions)` and `SetAutoLabels { path, labels, summary, ai_refined }` (strictly additive; `magni-proto` v4 / MyMD remain compatible).
+- **CLI:** `magni map [--scope <DIR>] [--no-links] [--no-topics] [--no-similar] [--no-orphans] [--rebuild-labels] [--json]`.
+- **MyMagni GUI (`crates/magni-app/src/map.rs`, `ui.rs`, `backend.rs`, `i18n.rs`):**
+  - **Map** view toggle in the top bar (and `--map` launch flag) rendering a GPU force-directed Knowledge Map via GPUI `canvas()`, batched `PathBuilder::stroke` edges, and anti-aliased `paint_quad` hub/document nodes (`en` + `zh-TW`, dark + light themes).
+  - Interactive pan, cursor-anchored scroll zoom, live node dragging, hover 1-hop neighborhood highlight, live top-bar search filter highlighting, layer toggles (`Topics`, `Links`, `Similar`, `Orphans`, `Labels`), `Fit` / `Re-layout` / `Rebuild Labels`, and a right-hand **Node Inspector** with clickable auto-label chips, manual tags, connected nodes, Open / Open in MyMD, and **Refine with AI**.
+
 ## Cross-Cutting
 
 - Fixture collection: wikilinks, aliases, name collisions, CJK names, renames, unresolved links.

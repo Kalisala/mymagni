@@ -3,6 +3,7 @@
 mod assets;
 mod backend;
 mod i18n;
+mod map;
 mod prefs;
 mod textfield;
 mod theme;
@@ -54,6 +55,10 @@ struct Args {
     /// Start minimized to the Windows system tray (quiet live-watcher mode).
     #[arg(long)]
     minimized: bool,
+
+    /// Open directly into the K7 Knowledge Map view.
+    #[arg(long)]
+    map: bool,
 }
 
 fn main() {
@@ -92,6 +97,7 @@ fn main() {
     );
     let initial_query = args.query;
     let start_minimized = args.minimized;
+    let start_in_map = args.map;
 
     let (tray_handle, tray_rx) = TrayHandle::spawn(initial_locale);
     let tray_rx = std::sync::Mutex::new(Some(tray_rx));
@@ -136,6 +142,7 @@ fn main() {
                     MagniAppView::new(
                         config.clone(),
                         initial_query.clone(),
+                        start_in_map,
                         initial_theme,
                         initial_locale,
                         tray_for_win.clone(),

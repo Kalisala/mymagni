@@ -5,6 +5,7 @@ use crate::backend::{
 };
 use crate::textfield::TextField;
 use crate::i18n::Locale;
+use crate::map::KnowledgeMapState;
 use crate::prefs::UiPrefs;
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::tray::{TrayEvent, TrayHandle};
@@ -14,13 +15,15 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
     HighlightStyle, Image, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, PathPromptOptions, Pixels, Point, ScrollStrategy,
-    ShapedLine, SharedString, Style, StyledText, TextRun, Transformation, UTF16Selection,
-    UnderlineStyle, UniformListScrollHandle, Window, anchored, deferred, div, fill, img,
-    percentage, point, prelude::*, px, relative, rgb, rgba, size, svg, uniform_list,
+    ScrollWheelEvent, ShapedLine, SharedString, Style, StyledText, TextRun, Transformation,
+    UTF16Selection, UnderlineStyle, UniformListScrollHandle, Window, anchored, canvas, deferred,
+    div, fill, img, percentage, point, prelude::*, px, relative, rgb, rgba, size, svg,
+    uniform_list,
 };
 use magni_core::{
-    FileAnnotations, FileCategory, MagniConfig, ModelState, OnlineFilter, Query, QueryMode,
-    SearchHit, SemanticStatus, SizeConstraint, SortOrder, TypeFilter, VolumeInfo,
+    FileAnnotations, FileCategory, GraphEdgeKind, GraphNodeKind, KnowledgeMapOptions, MagniConfig,
+    ModelState, OnlineFilter, Query, QueryMode, SearchHit, SemanticStatus, SizeConstraint,
+    SortOrder, TypeFilter, VolumeInfo,
 };
 use magni_index::IndexStatus;
 use std::ops::Range;
@@ -37,6 +40,12 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_AUTHOR: &str = "Kai fong Chang";
 const LICENSE_TEXT: &str = include_str!("../../../LICENSE");
 const THIRD_PARTY_NOTICES_TEXT: &str = include_str!("../../../THIRD_PARTY_NOTICES.txt");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainView {
+    Search,
+    Map,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AboutTab {
@@ -264,6 +273,13 @@ pub struct MagniAppView {
     ask_config: magni_ask::AskConfig,
     ask_result: Option<magni_ask::AskResult>,
     ask_error: Option<String>,
+    // K7 Knowledge Map view
+    main_view: MainView,
+    map_state: KnowledgeMapState,
+    map_loading: bool,
+    map_loaded: bool,
+    last_map_gen: u64,
+    refining_path: Option<String>,
 }
 
 impl MagniAppView {
@@ -271,6 +287,7 @@ impl MagniAppView {
     pub fn new(
         config: MagniConfig,
         initial_query: Option<String>,
+        start_in_map: bool,
         theme: ThemeMode,
         locale: Locale,
         tray: TrayHandle,
@@ -361,9 +378,21 @@ impl MagniAppView {
             ask_config,
             ask_result: None,
             ask_error: None,
+            main_view: if start_in_map {
+                MainView::Map
+            } else {
+                MainView::Search
+            },
+            map_state: KnowledgeMapState::default(),
+            map_loading: false,
+            map_loaded: false,
+            last_map_gen: 0,
+            refining_path: None,
         };
 
-        if !view.query.text.is_empty() {
+        if start_in_map {
+            view.request_knowledge_map(false);
+        } else if !view.query.text.is_empty() {
             view.trigger_search();
         }
         view
@@ -507,14 +536,200 @@ impl MagniAppView {
     }
 
     fn is_animating(&self) -> bool {
-        self.is_searching || self.indexing_progress.is_some() || self.ask_loading
+        self.is_searching
+            || self.indexing_progress.is_some()
+            || self.ask_loading
+            || self.map_loading
+            || self.refining_path.is_some()
     }
 
     fn advance_spinner(&mut self, cx: &mut Context<Self>) {
+        let mut notify = false;
         if self.is_animating() {
             self.spinner_phase = (self.spinner_phase + 0.03) % 1.0;
+            notify = true;
+        }
+        if self.main_view == MainView::Map && self.map_state.is_simulating() {
+            self.map_state.step_physics();
+            notify = true;
+        }
+        if notify {
             cx.notify();
         }
+    }
+
+    // ---------------------------------------------------------------- K7 Knowledge Map
+
+    fn map_options(&self, rebuild_labels: bool) -> KnowledgeMapOptions {
+        KnowledgeMapOptions {
+            scope: None,
+            include_links: self.map_state.show_links,
+            include_topics: self.map_state.show_topics,
+            include_similar: self.map_state.show_similar,
+            include_orphans: self.map_state.show_orphans,
+            min_similarity: None,
+            max_nodes: 800,
+            rebuild_labels,
+        }
+    }
+
+    fn request_knowledge_map(&mut self, rebuild_labels: bool) {
+        self.map_loading = true;
+        let opts = self.map_options(rebuild_labels);
+        self.last_map_gen = self.backend.load_knowledge_map(opts);
+    }
+
+    fn set_main_view(&mut self, view: MainView, cx: &mut Context<Self>) {
+        if self.main_view != view {
+            self.main_view = view;
+            self.open_dropdown = None;
+            if view == MainView::Map && !self.map_loaded && !self.map_loading {
+                self.request_knowledge_map(false);
+            }
+            cx.notify();
+        }
+    }
+
+    fn focus_map_node(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(pos) = self.map_state.positions.get(idx).copied() {
+            self.map_state.selected = Some(idx);
+            self.map_state.pan = (-pos.x, -pos.y);
+            if self.map_state.zoom < 1.1 {
+                self.map_state.zoom = 1.1;
+            }
+            cx.notify();
+        }
+    }
+
+    fn focus_topic_by_name(&mut self, topic: &str, cx: &mut Context<Self>) {
+        let want = format!("#{}", topic.trim_start_matches('#').to_lowercase());
+        if let Some(idx) = self
+            .map_state
+            .graph
+            .nodes
+            .iter()
+            .position(|n| n.kind == GraphNodeKind::Topic && n.label.to_lowercase() == want)
+        {
+            self.focus_map_node(idx, cx);
+        }
+    }
+
+    fn on_map_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.map_state.last_bounds else {
+            return;
+        };
+        let mx: f32 = event.position.x.into();
+        let my: f32 = event.position.y.into();
+        self.map_state.last_mouse = Some((mx, my));
+        if let Some(hit_idx) = self.map_state.hit_test(event.position, bounds) {
+            self.map_state.selected = Some(hit_idx);
+            if event.click_count >= 2 {
+                if let Some(path) = self
+                    .map_state
+                    .graph
+                    .nodes
+                    .get(hit_idx)
+                    .and_then(|n| n.full_path.as_deref())
+                {
+                    open_hit_path(path, None);
+                }
+            } else {
+                self.map_state.dragging_node = Some(hit_idx);
+                self.map_state.alpha = self.map_state.alpha.max(0.35);
+            }
+        } else {
+            self.map_state.panning = true;
+            if event.click_count >= 2 {
+                self.map_state.fit_to_bounds(bounds);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_map_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.map_state.last_bounds else {
+            return;
+        };
+        let mx: f32 = event.position.x.into();
+        let my: f32 = event.position.y.into();
+        if let Some(idx) = self.map_state.dragging_node {
+            if event.pressed_button == Some(MouseButton::Left) {
+                let (wx, wy) = self.map_state.screen_to_world(event.position, bounds);
+                if let Some(p) = self.map_state.positions.get_mut(idx) {
+                    p.x = wx;
+                    p.y = wy;
+                    p.vx = 0.0;
+                    p.vy = 0.0;
+                }
+                self.map_state.alpha = self.map_state.alpha.max(0.25);
+                cx.notify();
+                return;
+            } else {
+                self.map_state.dragging_node = None;
+            }
+        }
+        if self.map_state.panning {
+            if event.pressed_button == Some(MouseButton::Left) {
+                if let Some((lx, ly)) = self.map_state.last_mouse {
+                    let dx = (mx - lx) / self.map_state.zoom;
+                    let dy = (my - ly) / self.map_state.zoom;
+                    self.map_state.pan.0 += dx;
+                    self.map_state.pan.1 += dy;
+                    self.map_state.last_mouse = Some((mx, my));
+                    cx.notify();
+                    return;
+                }
+            } else {
+                self.map_state.panning = false;
+            }
+        }
+        let next_hover = self.map_state.hit_test(event.position, bounds);
+        if next_hover != self.map_state.hovered {
+            self.map_state.hovered = next_hover;
+            cx.notify();
+        }
+    }
+
+    fn on_map_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.map_state.dragging_node.is_some() || self.map_state.panning {
+            self.map_state.dragging_node = None;
+            self.map_state.panning = false;
+            self.map_state.last_mouse = None;
+            cx.notify();
+        }
+    }
+
+    fn on_map_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.map_state.last_bounds else {
+            return;
+        };
+        let dy: f32 = event.delta.pixel_delta(px(28.0)).y.into();
+        if dy.abs() < 0.01 {
+            return;
+        }
+        let factor = if dy > 0.0 { 1.12 } else { 1.0 / 1.12 };
+        self.map_state.zoom_at(factor, event.position, bounds);
+        cx.notify();
     }
 
     fn field(&self) -> &TextField {
@@ -553,12 +768,17 @@ impl MagniAppView {
     }
 
     fn placeholder_text(&self) -> &'static str {
-        self.locale.placeholder(self.mode)
+        if self.main_view == MainView::Map {
+            self.locale.t().map_filter_placeholder
+        } else {
+            self.locale.placeholder(self.mode)
+        }
     }
 
-    /// After an edit of the active input: the search box re-runs the search.
+    /// After an edit of the active input: the search box re-runs the search (or filters Map).
     fn after_edit(&mut self, changed: bool, cx: &mut Context<Self>) {
-        if changed && self.active_input == InputTarget::Query {
+        if changed && self.active_input == InputTarget::Query && self.main_view == MainView::Search
+        {
             self.trigger_search();
         }
         cx.notify();
@@ -993,6 +1213,37 @@ impl MagniAppView {
                 }
                 cx.notify();
             }
+            BackendEvent::KnowledgeMapLoaded { gen_id, result } => {
+                if gen_id < self.last_map_gen {
+                    return;
+                }
+                self.map_loading = false;
+                self.map_loaded = true;
+                match result {
+                    Ok(graph) => {
+                        self.map_state.load_graph(graph);
+                    }
+                    Err(err) => {
+                        self.toast_msg = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            BackendEvent::LabelsRefined { full_path, result } => {
+                if self.refining_path.as_deref() == Some(full_path.as_str()) {
+                    self.refining_path = None;
+                }
+                match result {
+                    Ok(_) => {
+                        self.toast_msg = Some(self.locale.t().map_toast_refined.into());
+                        self.request_knowledge_map(false);
+                    }
+                    Err(err) => {
+                        self.toast_msg = Some(err);
+                    }
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -1172,7 +1423,9 @@ impl MagniAppView {
     }
 
     fn set_mode(&mut self, mode: QueryMode, cx: &mut Context<Self>) {
-        if self.mode != mode {
+        let switched_view = self.main_view != MainView::Search;
+        self.main_view = MainView::Search;
+        if self.mode != mode || switched_view {
             self.mode = mode;
             self.trigger_search();
             cx.notify();
@@ -1437,7 +1690,7 @@ impl MagniAppView {
                         target: QueryMode,
                         color: u32,
                         cx: &mut Context<Self>| {
-            let active = self.mode == target;
+            let active = self.main_view == MainView::Search && self.mode == target;
             div()
                 .id(id)
                 .px_2p5()
@@ -1661,6 +1914,49 @@ impl MagniAppView {
                         p.accent_emerald,
                         cx,
                     )),
+            )
+            // K7 Knowledge Map toggle pill
+            .child(
+                div()
+                    .id("btn-view-map")
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if self.main_view == MainView::Map {
+                        rgb(p.accent_emerald)
+                    } else {
+                        rgb(p.bg_input)
+                    })
+                    .border_1()
+                    .border_color(if self.main_view == MainView::Map {
+                        rgb(p.accent_emerald)
+                    } else {
+                        rgb(p.border_subtle)
+                    })
+                    .hover(move |st| st.border_color(rgb(p.accent_emerald)))
+                    .text_xs()
+                    .text_color(if self.main_view == MainView::Map {
+                        rgb(p.text_on_accent)
+                    } else {
+                        rgb(p.text_secondary)
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = if this.main_view == MainView::Map {
+                            MainView::Search
+                        } else {
+                            MainView::Map
+                        };
+                        this.set_main_view(next, cx);
+                    }))
+                    .child(s.view_map),
             )
             // K6 Ask with Citations button
             .child(
@@ -3758,6 +4054,715 @@ impl MagniAppView {
         )
     }
 
+    /// K7: Interactive GPU Knowledge Map (force-directed graph + layer controls + Node Inspector).
+    fn render_knowledge_map_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let loc = self.locale;
+        let s = loc.t();
+        let stats = &self.map_state.graph.stats;
+        let view_entity = cx.entity().clone();
+        let theme = self.theme;
+        let filter_query = self.query.text.clone();
+
+        let toggle_pill = |id: &'static str,
+                           label: &'static str,
+                           on: bool,
+                           accent: u32,
+                           handler: fn(&mut Self, &mut Context<Self>),
+                           cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(if on {
+                    rgb(p.bg_accent_blue_tint)
+                } else {
+                    rgb(p.bg_input)
+                })
+                .border_1()
+                .border_color(if on {
+                    rgb(accent)
+                } else {
+                    rgb(p.border_subtle)
+                })
+                .hover(move |st| st.border_color(rgb(accent)))
+                .text_xs()
+                .text_color(if on {
+                    rgb(p.text_primary)
+                } else {
+                    rgb(p.text_muted)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
+                .child(label)
+        };
+
+        let toolbar = div()
+            .px_4()
+            .py_1p5()
+            .bg(rgb(p.bg_filter_bar))
+            .border_b_1()
+            .border_color(rgb(p.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(toggle_pill(
+                        "map-tog-topics",
+                        s.map_toggle_topics,
+                        self.map_state.show_topics,
+                        p.accent_amber,
+                        |this, cx| {
+                            this.map_state.show_topics = !this.map_state.show_topics;
+                            this.request_knowledge_map(false);
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(toggle_pill(
+                        "map-tog-links",
+                        s.map_toggle_links,
+                        self.map_state.show_links,
+                        p.accent_blue,
+                        |this, cx| {
+                            this.map_state.show_links = !this.map_state.show_links;
+                            this.request_knowledge_map(false);
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(toggle_pill(
+                        "map-tog-similar",
+                        s.map_toggle_similar,
+                        self.map_state.show_similar,
+                        p.accent_violet,
+                        |this, cx| {
+                            this.map_state.show_similar = !this.map_state.show_similar;
+                            this.request_knowledge_map(false);
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(toggle_pill(
+                        "map-tog-orphans",
+                        s.map_toggle_orphans,
+                        self.map_state.show_orphans,
+                        p.accent_emerald,
+                        |this, cx| {
+                            this.map_state.show_orphans = !this.map_state.show_orphans;
+                            this.request_knowledge_map(false);
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(toggle_pill(
+                        "map-tog-labels",
+                        s.map_toggle_labels,
+                        self.map_state.show_labels,
+                        p.accent_blue,
+                        |this, cx| {
+                            this.map_state.show_labels = !this.map_state.show_labels;
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.text_muted))
+                            .child(loc.map_stats(
+                                stats.total_files,
+                                stats.topic_nodes,
+                                self.map_state.graph.edges.len(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("map-btn-fit")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(p.bg_input))
+                            .border_1()
+                            .border_color(rgb(p.border_subtle))
+                            .hover(move |st| st.border_color(rgb(p.accent_blue)))
+                            .text_xs()
+                            .text_color(rgb(p.text_secondary))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(b) = this.map_state.last_bounds {
+                                    this.map_state.fit_to_bounds(b);
+                                }
+                                cx.notify();
+                            }))
+                            .child(s.map_btn_fit),
+                    )
+                    .child(
+                        div()
+                            .id("map-btn-relayout")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(p.bg_input))
+                            .border_1()
+                            .border_color(rgb(p.border_subtle))
+                            .hover(move |st| st.border_color(rgb(p.accent_blue)))
+                            .text_xs()
+                            .text_color(rgb(p.text_secondary))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.map_state.reheat();
+                                cx.notify();
+                            }))
+                            .child(s.map_btn_relayout),
+                    )
+                    .child(
+                        div()
+                            .id("map-btn-rebuild")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(p.bg_input))
+                            .border_1()
+                            .border_color(rgb(p.border_subtle))
+                            .hover(move |st| st.border_color(rgb(p.accent_emerald)))
+                            .text_xs()
+                            .text_color(rgb(p.text_secondary))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_knowledge_map(true);
+                                cx.notify();
+                            }))
+                            .child(s.map_btn_rebuild),
+                    ),
+            );
+
+        let graph_area: AnyElement = if self.map_loading && self.map_state.graph.nodes.is_empty() {
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .bg(rgb(if theme.is_dark() { 0x162026 } else { 0xF1F5F8 }))
+                .text_sm()
+                .text_color(rgb(p.text_secondary))
+                .child(
+                    svg()
+                        .path("icons/spinner.svg")
+                        .size(px(16.0))
+                        .text_color(rgb(p.accent_amber))
+                        .with_transformation(Transformation::rotate(percentage(
+                            self.spinner_phase,
+                        ))),
+                )
+                .child(s.map_loading)
+                .into_any_element()
+        } else if self.map_state.graph.nodes.is_empty() {
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .bg(rgb(if theme.is_dark() { 0x162026 } else { 0xF1F5F8 }))
+                .text_sm()
+                .text_color(rgb(p.text_muted))
+                .child(s.map_empty)
+                .child(
+                    div()
+                        .id("map-empty-add-folder")
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(rgb(p.accent_blue))
+                        .text_xs()
+                        .text_color(rgb(p.text_on_accent))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.prompt_index_folder(cx);
+                        }))
+                        .child(s.choose_folder_cta),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("knowledge-map-canvas-wrap")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .cursor(if self.map_state.dragging_node.is_some() || self.map_state.panning {
+                    CursorStyle::ClosedHand
+                } else if self.map_state.hovered.is_some() {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::OpenHand
+                })
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_map_mouse_down))
+                .on_mouse_move(cx.listener(Self::on_map_mouse_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_map_mouse_up))
+                .on_scroll_wheel(cx.listener(Self::on_map_scroll_wheel))
+                .child(
+                    canvas(
+                        move |bounds, _window, cx| {
+                            view_entity.update(cx, |this, _| {
+                                this.map_state.last_bounds = Some(bounds);
+                                if this.map_state.needs_fit {
+                                    this.map_state.fit_to_bounds(bounds);
+                                }
+                            });
+                            view_entity
+                        },
+                        move |bounds, view_entity, window, cx| {
+                            let snap = view_entity.read(cx).map_state.clone();
+                            snap.paint(bounds, theme, &filter_query, window, cx);
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(toolbar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .overflow_hidden()
+                    .child(graph_area)
+                    .child(self.render_map_inspector(cx)),
+            )
+    }
+
+    /// Right-hand inspector panel for the Knowledge Map: shows auto-labels, manual tags, AI
+    /// refine action, and clickable connected nodes (or top Topic hubs when nothing is selected).
+    fn render_map_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let loc = self.locale;
+        let s = loc.t();
+        let selected_node = self
+            .map_state
+            .selected
+            .and_then(|i| self.map_state.graph.nodes.get(i).map(|n| (i, n)));
+
+        let body: AnyElement = match selected_node {
+            None => {
+                // Show top Topic hubs so the user can explore constellations with one click.
+                let mut topics: Vec<(usize, &magni_core::GraphNode)> = self
+                    .map_state
+                    .graph
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.kind == GraphNodeKind::Topic)
+                    .collect();
+                topics.sort_by(|a, b| b.1.degree.cmp(&a.1.degree));
+                let topic_pills: Vec<AnyElement> = topics
+                    .into_iter()
+                    .take(24)
+                    .map(|(idx, n)| {
+                        div()
+                            .id(("map-top-topic", idx))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(p.bg_window))
+                            .border_1()
+                            .border_color(rgb(p.border_subtle))
+                            .hover(move |st| st.border_color(rgb(p.accent_amber)))
+                            .text_xs()
+                            .text_color(rgb(p.text_primary))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_map_node(idx, cx);
+                            }))
+                            .child(format!("{} ({})", n.label, n.degree))
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(18.0))
+                            .text_color(rgb(p.text_muted))
+                            .child(s.map_inspector_hint),
+                    )
+                    .when(!topic_pills.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(p.text_secondary))
+                                        .child(s.map_toggle_topics),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .children(topic_pills),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Some((sel_idx, node)) => {
+                let is_topic = node.kind == GraphNodeKind::Topic;
+                let full_path = node.full_path.clone();
+                let is_refining = full_path
+                    .as_deref()
+                    .is_some_and(|fp| self.refining_path.as_deref() == Some(fp));
+                let neighbors = self.map_state.neighbors(sel_idx);
+
+                let auto_chips: Vec<AnyElement> = node
+                    .auto_labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, lbl)| {
+                        let lbl_click = lbl.clone();
+                        div()
+                            .id(("map-auto-lbl", i))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(p.bg_accent_amber_tint))
+                            .text_xs()
+                            .text_color(rgb(p.accent_amber))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_topic_by_name(&lbl_click, cx);
+                            }))
+                            .child(format!("#{lbl}"))
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let manual_chips: Vec<AnyElement> = node
+                    .manual_tags
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tag)| {
+                        let tag_click = tag.clone();
+                        div()
+                            .id(("map-man-tag", i))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(p.bg_accent_blue_tint))
+                            .text_xs()
+                            .text_color(rgb(p.accent_blue))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_topic_by_name(&tag_click, cx);
+                            }))
+                            .child(format!("#{tag}"))
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let conn_rows: Vec<AnyElement> = neighbors
+                    .into_iter()
+                    .take(40)
+                    .filter_map(|(nb_idx, kind, weight)| {
+                        let nb = self.map_state.graph.nodes.get(nb_idx)?;
+                        let badge = loc.map_edge_reason(kind, weight);
+                        let (badge_bg, badge_fg) = match kind {
+                            GraphEdgeKind::Link => (p.bg_accent_blue_tint, p.accent_blue),
+                            GraphEdgeKind::Tag => (p.bg_accent_emerald_tint, p.accent_emerald),
+                            GraphEdgeKind::Similar => (p.bg_accent_amber_tint, p.accent_amber),
+                        };
+                        Some(
+                            div()
+                                .id(("map-nb", nb_idx))
+                                .px_2()
+                                .py_1p5()
+                                .rounded_sm()
+                                .bg(rgb(p.bg_window))
+                                .border_1()
+                                .border_color(rgb(p.border_subtle))
+                                .hover(move |st| st.border_color(rgb(p.accent_blue)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.focus_map_node(nb_idx, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(p.text_primary))
+                                        .truncate()
+                                        .child(nb.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(badge_bg))
+                                        .text_xs()
+                                        .text_color(rgb(badge_fg))
+                                        .child(badge),
+                                )
+                                .into_any_element(),
+                        )
+                    })
+                    .collect();
+
+                let mut col = div().p_3().flex().flex_col().gap_3();
+                // Title & kind badge
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .text_color(rgb(p.text_primary))
+                                        .truncate()
+                                        .child(node.label.clone()),
+                                )
+                                .when(is_topic, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(p.bg_accent_amber_tint))
+                                            .text_xs()
+                                            .text_color(rgb(p.accent_amber))
+                                            .child(s.map_topic_hub_badge),
+                                    )
+                                })
+                                .when(node.ai_refined, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(p.bg_accent_emerald_tint))
+                                            .text_xs()
+                                            .text_color(rgb(p.accent_emerald))
+                                            .child(s.map_ai_refined_badge),
+                                    )
+                                }),
+                        )
+                        .when_some(node.full_path.clone(), |el, fp| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.text_muted))
+                                    .truncate()
+                                    .child(fp),
+                            )
+                        })
+                        .when_some(node.summary.clone(), |el, sum| {
+                            el.child(
+                                div()
+                                    .mt_1()
+                                    .p_2()
+                                    .rounded_sm()
+                                    .bg(rgb(p.bg_window))
+                                    .text_xs()
+                                    .line_height(px(17.0))
+                                    .text_color(rgb(p.text_secondary))
+                                    .child(sum),
+                            )
+                        }),
+                );
+
+                // Actions for file nodes (Open / Explorer / AI Refine)
+                if let Some(fp) = full_path {
+                    let fp_open = fp.clone();
+                    let fp_reveal = fp.clone();
+                    let fp_ai = fp.clone();
+                    let title_ai = node.label.clone();
+                    let is_md = is_markdown_path(&fp) && find_mymd().is_some();
+                    col = col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("map-insp-open")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgb(p.accent_blue))
+                                    .text_xs()
+                                    .text_color(rgb(p.text_on_accent))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| open_hit_path(&fp_open, None))
+                                    .child(if is_md { s.btn_open_mymd } else { s.btn_open }),
+                            )
+                            .child(
+                                div()
+                                    .id("map-insp-explorer")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgb(p.bg_input))
+                                    .border_1()
+                                    .border_color(rgb(p.border_subtle))
+                                    .hover(move |st| st.border_color(rgb(p.accent_blue)))
+                                    .text_xs()
+                                    .text_color(rgb(p.text_secondary))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| reveal_in_file_manager(&fp_reveal))
+                                    .child(s.btn_explorer),
+                            )
+                            .child(
+                                div()
+                                    .id("map-insp-ai-refine")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgb(p.bg_accent_amber_tint))
+                                    .border_1()
+                                    .border_color(rgb(p.accent_amber))
+                                    .text_xs()
+                                    .text_color(rgb(p.accent_amber))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.refining_path.is_none() {
+                                            let cfg =
+                                                magni_ask::AskConfig::load_effective(&this.data_dir);
+                                            this.refining_path = Some(fp_ai.clone());
+                                            this.backend.refine_labels_ai(
+                                                fp_ai.clone(),
+                                                title_ai.clone(),
+                                                cfg,
+                                            );
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(if is_refining {
+                                        s.map_refining_ai
+                                    } else {
+                                        s.map_refine_ai
+                                    }),
+                            ),
+                    );
+                }
+
+                // Auto-labels
+                if !auto_chips.is_empty() {
+                    col = col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.text_secondary))
+                                    .child(s.map_auto_labels),
+                            )
+                            .child(div().flex().flex_wrap().gap_1().children(auto_chips)),
+                    );
+                }
+
+                // Manual tags
+                if !manual_chips.is_empty() {
+                    col = col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.text_secondary))
+                                    .child(s.map_manual_tags),
+                            )
+                            .child(div().flex().flex_wrap().gap_1().children(manual_chips)),
+                    );
+                }
+
+                // Connections list
+                if !conn_rows.is_empty() {
+                    let conn_count = conn_rows.len();
+                    col = col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.text_secondary))
+                                    .child(format!("{} ({conn_count})", s.map_connections)),
+                            )
+                            .children(conn_rows),
+                    );
+                }
+
+                col.into_any_element()
+            }
+        };
+
+        div()
+            .id("map-inspector-panel")
+            .w(px(320.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(rgb(p.bg_panel))
+            .border_l_1()
+            .border_color(rgb(p.border_subtle))
+            .overflow_y_scroll()
+            .child(body)
+    }
+
     fn render_results_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let loc = self.locale;
@@ -5048,9 +6053,15 @@ impl Render for MagniAppView {
             .bg(rgb(p.bg_window))
             .text_color(rgb(p.text_primary))
             .child(self.render_top_bar(cx))
-            .children(self.render_filter_bar(cx))
+            .children(if self.main_view == MainView::Search {
+                self.render_filter_bar(cx).map(|el| el.into_any_element())
+            } else {
+                None
+            })
             .children(self.render_indexing_progress_bar())
-            .child(
+            .child(if self.main_view == MainView::Map {
+                self.render_knowledge_map_view(cx).into_any_element()
+            } else {
                 div()
                     .flex_1()
                     .min_h_0()
@@ -5058,8 +6069,9 @@ impl Render for MagniAppView {
                     .overflow_hidden()
                     .child(self.render_results_pane(cx))
                     .child(self.render_splitter(cx))
-                    .child(self.render_preview_pane(cx)),
-            )
+                    .child(self.render_preview_pane(cx))
+                    .into_any_element()
+            })
             .child(self.render_status_bar())
             .children(if self.show_about_modal {
                 Some(self.render_about_modal(cx))

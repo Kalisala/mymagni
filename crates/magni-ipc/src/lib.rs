@@ -3,8 +3,9 @@ pub mod usn;
 use anyhow::{Context, Result, bail};
 use magni_core::{
     BacklinksResponse, ChunkReadResult, CollectionInfo, FileAnnotations, Highlight, HighlightInput,
-    ImportMode, ImportStats, LinkCompletion, LinkTarget, OutlinksResponse, Query, RelatedResponse,
-    SavedSearch, SearchResponse, SemanticStatus, TagCount, VolumeId, VolumeInfo,
+    ImportMode, ImportStats, KnowledgeMapOptions, KnowledgeMapResponse, LinkCompletion, LinkTarget,
+    OutlinksResponse, Query, RelatedResponse, SavedSearch, SearchResponse, SemanticStatus,
+    TagCount, VolumeId, VolumeInfo,
 };
 use magni_index::{ContentBatchStats, IndexStatus, LinkBatchStats};
 use serde::{Deserialize, Serialize};
@@ -17,8 +18,9 @@ const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// v1: original search/index protocol. v2: `Hello` handshake + K1 link-graph requests.
 /// v3: K3 sidecar annotations. v4: K4 semantic search (`Related`, `SemanticStatus`, ...).
 /// v5: K5 `ReadChunk` (cited document reading for `magni mcp`).
-/// Client apps (`magni-proto` v4, e.g. MyMD) stay compatible since v5 is strictly additive.
-pub const PROTO_VERSION: u32 = 5;
+/// v6: K7 `KnowledgeMap` & `SetAutoLabels` (auto-labeling + interactive Knowledge Map).
+/// Client apps (`magni-proto` v4, e.g. MyMD) stay compatible since v5/v6 are strictly additive.
+pub const PROTO_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
@@ -97,6 +99,16 @@ pub enum IpcRequest {
         max_lines: usize,
         anchor: Option<String>,
     },
+
+    /// K7: build the auto-labeled Knowledge Map graph (documents, topic hubs, links & similarity).
+    KnowledgeMap(KnowledgeMapOptions),
+    /// K7: persist user-edited or AI-refined auto-labels and summary for a file.
+    SetAutoLabels {
+        path: PathBuf,
+        labels: Vec<String>,
+        summary: Option<String>,
+        ai_refined: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +162,7 @@ pub enum IpcResponse {
     Related(RelatedResponse),
     SemanticStatus(SemanticStatus),
     Chunk(ChunkReadResult),
+    KnowledgeMap(KnowledgeMapResponse),
 }
 
 pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<()>

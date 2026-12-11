@@ -275,6 +275,53 @@ pub fn ask_with_client(
     })
 }
 
+/// Optional K7 AI label refinement: asks the configured LLM for 3-5 concise topic labels and a
+/// 1-line summary for a document. Returns `(labels, summary)`.
+pub fn generate_labels(
+    title: &str,
+    excerpt: &str,
+    client: &dyn LlmClient,
+) -> Result<(Vec<String>, Option<String>)> {
+    let system = "\
+You generate concise knowledge-graph topic tags and a one-sentence summary for a document.\n\
+Reply with JSON ONLY, no markdown fences, matching:\n\
+{\"tags\": [\"topic1\", \"topic2\", \"topic3\"], \"summary\": \"One concise sentence.\"}\n\
+Use the document's primary language (e.g. Traditional Chinese or English). Keep tags short (1-3 words, no # prefix).";
+    let trimmed = truncate_chars(excerpt.trim(), 3200);
+    let user = format!("Title: {title}\n\nExcerpt:\n{trimmed}");
+    let raw = client.complete(system, &user)?;
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let json_slice = match (cleaned.find('{'), cleaned.rfind('}')) {
+        (Some(s), Some(e)) if e > s => &cleaned[s..=e],
+        _ => cleaned,
+    };
+    let v: serde_json::Value = serde_json::from_str(json_slice)
+        .map_err(|e| anyhow::anyhow!("LLM did not return valid JSON for labels ({e}): {cleaned}"))?;
+    let tags: Vec<String> = v["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .map(|s| s.trim().trim_start_matches('#').to_lowercase())
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .collect();
+    let summary = v["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if tags.is_empty() {
+        bail!("LLM returned no tags");
+    }
+    Ok((tags, summary))
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     match s.char_indices().nth(max_chars) {
         Some((b, _)) => format!("{}…", &s[..b]),

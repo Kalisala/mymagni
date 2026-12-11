@@ -284,6 +284,30 @@ enum Commands {
         json: bool,
     },
 
+    /// Build/inspect the auto-labeled Knowledge Map (topics, links, and content similarity).
+    Map {
+        /// Optional folder scope.
+        #[arg(long)]
+        scope: Option<PathBuf>,
+        /// Hide explicit `[[wikilink]]` edges.
+        #[arg(long)]
+        no_links: bool,
+        /// Hide auto-extracted topic/tag hub nodes.
+        #[arg(long)]
+        no_topics: bool,
+        /// Hide content-similarity edges.
+        #[arg(long)]
+        no_similar: bool,
+        /// Hide unconnected orphan nodes.
+        #[arg(long)]
+        no_orphans: bool,
+        /// Re-extract auto-labels instead of reusing cached ones.
+        #[arg(long)]
+        rebuild_labels: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Stop the running `magnid` daemon.
     Stop,
 
@@ -483,8 +507,24 @@ enum UsnCommands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Run on a dedicated 8 MiB stack and heap-box the CLI dispatch future so unoptimized
+    // debug builds on Windows (1 MiB default main stack) never overflow.
+    std::thread::Builder::new()
+        .name("magni-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
+                .build()?
+                .block_on(Box::pin(async_main()))
+        })?
+        .join()
+        .unwrap_or_else(|_| bail!("magni-main thread panicked"))
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     let mut config = MagniConfig::default();
     if let Some(dir) = cli.data_dir {
@@ -1508,6 +1548,57 @@ async fn main() -> Result<()> {
             }
         },
 
+        Commands::Map {
+            scope,
+            no_links,
+            no_topics,
+            no_similar,
+            no_orphans,
+            rebuild_labels,
+            json,
+        } => {
+            let opts = magni_core::KnowledgeMapOptions {
+                scope: scope.map(|p| absolute(&p)),
+                include_links: !no_links,
+                include_topics: !no_topics,
+                include_similar: !no_similar,
+                include_orphans: !no_orphans,
+                rebuild_labels,
+                ..Default::default()
+            };
+            match engine_request(&config, cli.standalone, IpcRequest::KnowledgeMap(opts)).await? {
+                IpcResponse::KnowledgeMap(m) if json => {
+                    println!("{}", serde_json::to_string_pretty(&m)?);
+                }
+                IpcResponse::KnowledgeMap(m) => {
+                    println!(
+                        "Knowledge Map: {} files ({} auto-labeled), {} topic hubs, {} edges (links={}, topics={}, similar={}) in {} ms",
+                        m.stats.total_files,
+                        m.stats.auto_labeled_files,
+                        m.stats.topic_nodes,
+                        m.edges.len(),
+                        m.stats.link_edges,
+                        m.stats.tag_edges,
+                        m.stats.similar_edges,
+                        m.stats.elapsed_ms,
+                    );
+                    let mut topics: Vec<_> = m
+                        .nodes
+                        .iter()
+                        .filter(|n| n.kind == magni_core::GraphNodeKind::Topic)
+                        .collect();
+                    topics.sort_by(|a, b| b.degree.cmp(&a.degree));
+                    if !topics.is_empty() {
+                        println!("\nTop topic hubs:");
+                        for t in topics.into_iter().take(15) {
+                            println!("  {:<24} ({} docs)", t.label, t.degree);
+                        }
+                    }
+                }
+                other => unexpected(other)?,
+            }
+        }
+
         Commands::Bench { count, dir, query } => {
             run_bench(count, dir, &query)?;
         }
@@ -1602,6 +1693,7 @@ fn min_proto(req: &IpcRequest) -> u32 {
         | IpcRequest::SetSemanticRoot { .. }
         | IpcRequest::SemanticSetup => 4,
         IpcRequest::ReadChunk { .. } => 5,
+        IpcRequest::KnowledgeMap(_) | IpcRequest::SetAutoLabels { .. } => 6,
         // Tag listings merge user tags since v3.
         _ => 3,
     }
@@ -1735,6 +1827,18 @@ fn engine_standalone(config: &MagniConfig, req: IpcRequest) -> Result<IpcRespons
             max_lines,
             anchor,
         } => IpcResponse::Chunk(mgr.read_chunk(&path, start_line, max_lines, anchor.as_deref())?),
+        IpcRequest::KnowledgeMap(opts) => IpcResponse::KnowledgeMap(mgr.knowledge_map(&opts)?),
+        IpcRequest::SetAutoLabels {
+            path,
+            labels,
+            summary,
+            ai_refined,
+        } => {
+            mgr.set_auto_labels(&path, labels, summary, ai_refined)?;
+            IpcResponse::Ack {
+                message: "auto-labels updated".into(),
+            }
+        }
         other => bail!("not a knowledge-engine request: {other:?}"),
     };
     Ok(resp)

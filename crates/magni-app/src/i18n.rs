@@ -575,6 +575,28 @@ impl Locale {
             Self::ZhTw => format!("引用來源（已引用 {cited}/{total} · {model} · {ms} ms）"),
         }
     }
+
+    pub fn map_stats(self, files: usize, topics: usize, edges: usize) -> String {
+        match self {
+            Self::En => format!("{files} files · {topics} topics · {edges} connections"),
+            Self::ZhTw => format!("{files} 個檔案 · {topics} 個主題 · {edges} 條連結"),
+        }
+    }
+
+    pub fn map_edge_reason(self, kind: magni_core::GraphEdgeKind, weight: f32) -> String {
+        match (self, kind) {
+            (Self::En, magni_core::GraphEdgeKind::Link) => "Link".into(),
+            (Self::ZhTw, magni_core::GraphEdgeKind::Link) => "連結".into(),
+            (Self::En, magni_core::GraphEdgeKind::Tag) => "Topic".into(),
+            (Self::ZhTw, magni_core::GraphEdgeKind::Tag) => "主題".into(),
+            (Self::En, magni_core::GraphEdgeKind::Similar) => {
+                format!("Similar ~{}%", (weight.clamp(0.0, 1.0) * 100.0).round() as u32)
+            }
+            (Self::ZhTw, magni_core::GraphEdgeKind::Similar) => {
+                format!("相似 ~{}%", (weight.clamp(0.0, 1.0) * 100.0).round() as u32)
+            }
+        }
+    }
 }
 
 impl FromStr for Locale {
@@ -757,6 +779,29 @@ pub struct Strings {
     pub ask_cited_badge: &'static str,
     pub ask_empty_hint: &'static str,
     pub ask_config_hint: &'static str,
+
+    // K7 Knowledge Map
+    pub view_map: &'static str,
+    pub map_filter_placeholder: &'static str,
+    pub map_toggle_topics: &'static str,
+    pub map_toggle_links: &'static str,
+    pub map_toggle_similar: &'static str,
+    pub map_toggle_orphans: &'static str,
+    pub map_toggle_labels: &'static str,
+    pub map_btn_fit: &'static str,
+    pub map_btn_relayout: &'static str,
+    pub map_btn_rebuild: &'static str,
+    pub map_loading: &'static str,
+    pub map_empty: &'static str,
+    pub map_inspector_hint: &'static str,
+    pub map_auto_labels: &'static str,
+    pub map_manual_tags: &'static str,
+    pub map_connections: &'static str,
+    pub map_refine_ai: &'static str,
+    pub map_refining_ai: &'static str,
+    pub map_ai_refined_badge: &'static str,
+    pub map_topic_hub_badge: &'static str,
+    pub map_toast_refined: &'static str,
 }
 
 pub const EN: Strings = Strings {
@@ -914,6 +959,28 @@ pub const EN: Strings = Strings {
     ask_cited_badge: "Cited",
     ask_empty_hint: "Press Enter to answer using retrieved passages with inline [1], [2] citations. Click any source to open it at the cited line.",
     ask_config_hint: "Customize model/URL via `magni ask config` or env vars (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `MAGNI_ASK_*`).",
+
+    view_map: "Map",
+    map_filter_placeholder: "Filter or highlight nodes, topics, or tags...",
+    map_toggle_topics: "Topics",
+    map_toggle_links: "Links",
+    map_toggle_similar: "Similar",
+    map_toggle_orphans: "Orphans",
+    map_toggle_labels: "Labels",
+    map_btn_fit: "Fit",
+    map_btn_relayout: "Re-layout",
+    map_btn_rebuild: "Rebuild Labels",
+    map_loading: "Auto-labeling documents & building Knowledge Map...",
+    map_empty: "No indexable documents yet. Index a folder to generate your Knowledge Map.",
+    map_inspector_hint: "Click any node to inspect its auto-labels & connections. Double-click to open. Scroll to zoom, drag to pan.",
+    map_auto_labels: "Auto-labels",
+    map_manual_tags: "Tags",
+    map_connections: "Connections",
+    map_refine_ai: "Refine with AI",
+    map_refining_ai: "Refining...",
+    map_ai_refined_badge: "AI",
+    map_topic_hub_badge: "Topic Hub",
+    map_toast_refined: "Refined document labels with AI",
 };
 
 pub const ZH_TW: Strings = Strings {
@@ -1071,6 +1138,28 @@ pub const ZH_TW: Strings = Strings {
     ask_cited_badge: "已引用",
     ask_empty_hint: "按 Enter 依檢索段落作答並附上 [1]、[2] 行內引文。點擊任一來源即可跳至該行開啟。",
     ask_config_hint: "可使用 `magni ask config` 或環境變數（`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`MAGNI_ASK_*`）自訂模型與端點。",
+
+    view_map: "圖譜",
+    map_filter_placeholder: "在知識圖譜中篩選或高亮節點、自動主題與標籤...",
+    map_toggle_topics: "主題",
+    map_toggle_links: "連結",
+    map_toggle_similar: "相似",
+    map_toggle_orphans: "孤立",
+    map_toggle_labels: "標籤",
+    map_btn_fit: "置中",
+    map_btn_relayout: "重排",
+    map_btn_rebuild: "重建標籤",
+    map_loading: "正在自動標記文件並建立知識圖譜...",
+    map_empty: "尚無可建立圖譜的文件。請先索引資料夾以產生知識圖譜。",
+    map_inspector_hint: "點擊節點檢視自動標籤與關聯；雙擊開啟檔案；滾輪縮放、拖曳平移。",
+    map_auto_labels: "自動標籤",
+    map_manual_tags: "手動標籤",
+    map_connections: "關聯節點",
+    map_refine_ai: "AI 優化標籤",
+    map_refining_ai: "優化中...",
+    map_ai_refined_badge: "AI",
+    map_topic_hub_badge: "主題樞紐",
+    map_toast_refined: "已使用 AI 更新文件標籤",
 };
 
 #[cfg(test)]
