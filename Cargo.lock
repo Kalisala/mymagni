@@ -3559,7 +3559,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "magni-annot"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3573,7 +3573,7 @@ dependencies = [
 
 [[package]]
 name = "magni-app"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "magni-ask"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "magni-core",
@@ -3611,7 +3611,7 @@ dependencies = [
 
 [[package]]
 name = "magni-cli"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3628,7 +3628,7 @@ dependencies = [
 
 [[package]]
 name = "magni-core"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "magni-proto",
@@ -3638,7 +3638,7 @@ dependencies = [
 
 [[package]]
 name = "magni-daemon"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3654,7 +3654,7 @@ dependencies = [
 
 [[package]]
 name = "magni-embed"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ort",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "magni-extract"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "lopdf",
@@ -3686,7 +3686,7 @@ dependencies = [
 
 [[package]]
 name = "magni-fs"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3702,7 +3702,7 @@ dependencies = [
 
 [[package]]
 name = "magni-index"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3727,7 +3727,7 @@ dependencies = [
 
 [[package]]
 name = "magni-ipc"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3750,7 +3750,7 @@ dependencies = [
 
 [[package]]
 name = "magni-usn-svc"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
